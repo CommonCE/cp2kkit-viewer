@@ -1,0 +1,9 @@
+[package]
+name = "cp2kkit-viewer"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+publish = false
+
+[dependencies]
+minifb = { version = "0.28", default-features = false, features = ["x11"] }
