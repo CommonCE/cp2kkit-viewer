@@ -60,9 +60,9 @@ pub fn clear_button_rect(width: usize, height: usize) -> UiRect {
     UiRect { x, y, w: bw, h: bh }
 }
 
-pub fn badge_size(text: &str) -> (i32, i32) {
-    let tw = text_width(text, 1);
-    (tw + 10, 7 + 6)
+fn badge_size(text: &str, rs: f32) -> (i32, i32) {
+    let s = rs.round().max(1.0) as i32;
+    (text_width(text, s) + 10 * s, 13 * s)
 }
 
 fn rect_segment_distance_sq(rect: UiRect, a: [f32; 2], b: [f32; 2]) -> f32 {
@@ -113,6 +113,7 @@ impl UiRect {
 }
 
 /// Computes an unobstructed screen-space placement for a 2-atom distance badge.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn place_distance_label(
     pa: Point,
     pb: Point,
@@ -125,7 +126,23 @@ pub fn place_distance_label(
     top_inset: usize,
     bottom_inset: usize,
 ) -> LabelPlacement {
-    let (bw, bh) = badge_size(text);
+    place_distance_label_scaled(pa, pb, ra, rb, text, other_circles, width, height, top_inset, bottom_inset, 1.0)
+}
+
+fn place_distance_label_scaled(
+    pa: Point,
+    pb: Point,
+    ra: f32,
+    rb: f32,
+    text: &str,
+    other_circles: &[(f32, f32, f32)],
+    width: usize,
+    height: usize,
+    top_inset: usize,
+    bottom_inset: usize,
+    rs: f32,
+) -> LabelPlacement {
+    let (bw, bh) = badge_size(text, rs);
     let mx = 0.5 * (pa[0] + pb[0]);
     let my = 0.5 * (pa[1] + pb[1]);
     let dx = pb[0] - pa[0];
@@ -136,7 +153,7 @@ pub fn place_distance_label(
     } else {
         (0.0, -1.0)
     };
-    let base_off = (bh as f32 * 0.6 + 10.0).max(16.0);
+    let base_off = (bh as f32 * 0.6 + 10.0 * rs).max(16.0 * rs);
     let mut candidates = Vec::with_capacity(8);
     for &mult in &[1.0_f32, 1.8, 2.8] {
         let d = base_off * mult;
@@ -256,6 +273,7 @@ pub fn dihedral_arc_world_geometry(
 
 /// Computes an unobstructed screen-space placement for a 3-atom angle badge near the arc.
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn place_angle_label(
     pa: Point,
     pb: Point,
@@ -271,7 +289,26 @@ pub fn place_angle_label(
     top_inset: usize,
     bottom_inset: usize,
 ) -> LabelPlacement {
-    let (bw, bh) = badge_size(text);
+    place_angle_label_scaled(pa, pb, pc, ra, rb, rc, arc_mid_screen, text, other_circles, width, height, top_inset, bottom_inset, 1.0)
+}
+
+fn place_angle_label_scaled(
+    pa: Point,
+    pb: Point,
+    pc: Point,
+    ra: f32,
+    rb: f32,
+    rc: f32,
+    arc_mid_screen: Option<Point>,
+    text: &str,
+    other_circles: &[(f32, f32, f32)],
+    width: usize,
+    height: usize,
+    top_inset: usize,
+    bottom_inset: usize,
+    rs: f32,
+) -> LabelPlacement {
+    let (bw, bh) = badge_size(text, rs);
     let half_diag = (bw as f32 * 0.5).hypot(bh as f32 * 0.5);
 
     let (anchor, bis_x, bis_y, arc_r) = if let Some(mid) = arc_mid_screen {
@@ -291,7 +328,7 @@ pub fn place_angle_label(
 
     let mut candidates = Vec::with_capacity(14);
     for &extra in &[10.0_f32, 24.0, 40.0] {
-        let d = arc_r + half_diag + extra;
+        let d = arc_r + half_diag + extra * rs;
         candidates.push((pb[0] + d * bis_x, pb[1] + d * bis_y));
     }
     for &side in &[-1.0_f32, 1.0] {
@@ -302,7 +339,7 @@ pub fn place_angle_label(
         ));
     }
     for &extra in &[12.0_f32, 28.0, 46.0] {
-        let d = rb + half_diag + extra;
+        let d = rb + half_diag + extra * rs;
         candidates.push((pb[0] - d * bis_x, pb[1] - d * bis_y));
     }
     for &side in &[-1.0_f32, 1.0] {
@@ -334,6 +371,7 @@ pub fn place_angle_label(
 
 /// Computes an unobstructed screen-space placement for a 4-atom dihedral badge near the dihedral arc.
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn place_dihedral_label(
     selected_pts: [Point; 4],
     selected_radii: [f32; 4],
@@ -346,7 +384,24 @@ pub fn place_dihedral_label(
     top_inset: usize,
     bottom_inset: usize,
 ) -> LabelPlacement {
-    let (bw, bh) = badge_size(text);
+    place_dihedral_label_scaled(selected_pts, selected_radii, center_screen, arc_mid_screen, text, other_circles, width, height, top_inset, bottom_inset, 1.0)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn place_dihedral_label_scaled(
+    selected_pts: [Point; 4],
+    selected_radii: [f32; 4],
+    center_screen: Point,
+    arc_mid_screen: Point,
+    text: &str,
+    other_circles: &[(f32, f32, f32)],
+    width: usize,
+    height: usize,
+    top_inset: usize,
+    bottom_inset: usize,
+    rs: f32,
+) -> LabelPlacement {
+    let (bw, bh) = badge_size(text, rs);
     let half_diag = (bw as f32 * 0.5).hypot(bh as f32 * 0.5);
 
     let dx = arc_mid_screen[0] - center_screen[0];
@@ -359,7 +414,7 @@ pub fn place_dihedral_label(
 
     let mut candidates = Vec::with_capacity(14);
     for &extra in &[12.0_f32, 26.0, 44.0] {
-        let dist = half_diag + extra;
+        let dist = half_diag + extra * rs;
         candidates.push((anchor[0] + dist * dir_x, anchor[1] + dist * dir_y));
     }
     for &side in &[-1.0_f32, 1.0] {
@@ -374,7 +429,7 @@ pub fn place_dihedral_label(
         ));
     }
     for &extra in &[16.0_f32, 34.0] {
-        let dist = half_diag + extra;
+        let dist = half_diag + extra * rs;
         candidates.push((
             center_screen[0] - dist * dir_x,
             center_screen[1] - dist * dir_y,
@@ -605,6 +660,10 @@ impl Theme {
 }
 
 pub struct RenderOptions<'a> {
+    pub transparent: bool,
+    pub render_scale: f32,
+    pub show_axes: bool,
+    pub show_colorbar: bool,
     pub mode: DisplayMode,
     pub theme: Theme,
     pub top_inset: usize,
@@ -817,6 +876,10 @@ impl View {
         self.pan_x = next_x;
         self.pan_y = next_y;
         changed
+    }
+
+    pub fn multiply_scale(&mut self, factor: f32) {
+        self.scale = (self.scale * factor).clamp(MIN_SCALE, MAX_SCALE);
     }
 
     pub fn zoom(&mut self, scroll_y: f32) -> bool {
@@ -1056,10 +1119,19 @@ fn blend_rgb(bg: u32, fg: u32, alpha: f32) -> u32 {
     (r.min(255) << 16) | (g.min(255) << 8) | b.min(255)
 }
 
+#[inline]
+fn rgb_f32(color: u32) -> [f32; 3] {
+    [16, 8, 0].map(|shift| ((color >> shift) & 255) as f32)
+}
+
 pub struct Canvas {
     width: usize,
     height: usize,
     pub pixels: Vec<u32>,
+    // RGB in byte units, alpha in [0, 1]. Allocated only for alpha exports.
+    premul: Vec<[f32; 4]>,
+    transparent_active: bool,
+    render_scale: f32,
     depth: Vec<f32>,
     iso_z0: Vec<f32>,
     iso_c0: Vec<u32>,
@@ -1077,6 +1149,9 @@ impl Canvas {
             width: w,
             height: h,
             pixels: vec![Theme::Light.background(); w * h],
+            premul: Vec::new(),
+            transparent_active: false,
+            render_scale: 1.0,
             depth: vec![f32::NEG_INFINITY; w * h],
             iso_z0: Vec::new(),
             iso_c0: Vec::new(),
@@ -1104,6 +1179,9 @@ impl Canvas {
         self.width = w;
         self.height = h;
         self.pixels.resize(w * h, Theme::Light.background());
+        if self.transparent_active {
+            self.premul.resize(w * h, [0.0; 4]);
+        }
         self.depth.resize(w * h, f32::NEG_INFINITY);
         if !self.iso_z0.is_empty() {
             self.iso_z0.resize(w * h, f32::NEG_INFINITY);
@@ -1114,6 +1192,92 @@ impl Canvas {
             self.iso_a1.resize(w * h, 0.0);
         }
         true
+    }
+
+    pub fn to_rgb_bytes(&self, supersample: usize) -> Vec<u8> {
+        let ss = supersample.max(1);
+        let (w, h) = (self.width / ss, self.height / ss);
+        let mut out = Vec::with_capacity(w * h * 3);
+        if w == 0 || h == 0 {
+            return out;
+        }
+        let count = (ss * ss) as u64;
+        for y in 0..h {
+            for x in 0..w {
+                let mut sum = [0_u64; 3];
+                for row in y * ss..(y + 1) * ss {
+                    let start = row * self.width + x * ss;
+                    for &p in &self.pixels[start..start + ss] {
+                        sum[0] += u64::from((p >> 16) & 255);
+                        sum[1] += u64::from((p >> 8) & 255);
+                        sum[2] += u64::from(p & 255);
+                    }
+                }
+                out.extend(sum.map(|c| ((c + count / 2) / count) as u8));
+            }
+        }
+        out
+    }
+
+    pub fn to_rgba_bytes(&self, supersample: usize) -> Vec<u8> {
+        let ss = supersample.max(1);
+        let (w, h) = (self.width / ss, self.height / ss);
+        let mut out = Vec::with_capacity(w * h * 4);
+        if !self.transparent_active {
+            for rgb in self.to_rgb_bytes(ss).chunks_exact(3) {
+                out.extend([rgb[0], rgb[1], rgb[2], 255]);
+            }
+            return out;
+        }
+        if w == 0 || h == 0 {
+            return out;
+        }
+        let count = (ss * ss) as f32;
+        for y in 0..h {
+            for x in 0..w {
+                let mut sum = [0.0; 4];
+                for row in y * ss..(y + 1) * ss {
+                    let start = row * self.width + x * ss;
+                    for p in &self.premul[start..start + ss] {
+                        for (sum, channel) in sum.iter_mut().zip(p) {
+                            *sum += channel;
+                        }
+                    }
+                }
+                let [pr, pg, pb, pa] = sum.map(|v| v / count);
+                let alpha = (pa * 255.0).round().clamp(0.0, 255.0) as u8;
+                if pa <= 1e-6 || alpha == 0 {
+                    out.extend([0; 4]);
+                } else {
+                    out.extend([pr, pg, pb].map(|c| (c / pa).round().clamp(0.0, 255.0) as u8));
+                    out.push(alpha);
+                }
+            }
+        }
+        out
+    }
+
+    #[inline]
+    fn write_opaque(&mut self, idx: usize, color: u32) {
+        if self.transparent_active {
+            let [r, g, b] = rgb_f32(color);
+            self.premul[idx] = [r, g, b, 1.0];
+        } else {
+            self.pixels[idx] = color;
+        }
+    }
+
+    #[inline]
+    fn blend_over_idx(&mut self, idx: usize, color: u32, alpha: f32) {
+        if self.transparent_active {
+            let a = alpha.clamp(0.0, 1.0);
+            let inv = 1.0 - a;
+            let [r, g, b] = rgb_f32(color);
+            let [dr, dg, db, da] = self.premul[idx];
+            self.premul[idx] = [r * a + dr * inv, g * a + dg * inv, b * a + db * inv, a + da * inv];
+        } else {
+            self.pixels[idx] = blend_rgb(self.pixels[idx], color, alpha);
+        }
     }
 
     pub fn fill_rect(&mut self, x: i32, y: i32, w: i32, h: i32, color: u32) {
@@ -1127,7 +1291,7 @@ impl Canvas {
         for py in y0..y1 {
             let row = py as usize * self.width;
             for px in x0..x1 {
-                self.pixels[row + px as usize] = color;
+                self.write_opaque(row + px as usize, color);
             }
         }
     }
@@ -1136,10 +1300,11 @@ impl Canvas {
         if w <= 0 || h <= 0 {
             return;
         }
-        self.fill_rect(x, y, w, 1, color);
-        self.fill_rect(x, y + h - 1, w, 1, color);
-        self.fill_rect(x, y, 1, h, color);
-        self.fill_rect(x + w - 1, y, 1, h, color);
+        let s = self.render_scale.round().max(1.0) as i32;
+        self.fill_rect(x, y, w, s, color);
+        self.fill_rect(x, y + h - s, w, s, color);
+        self.fill_rect(x, y, s, h, color);
+        self.fill_rect(x + w - s, y, s, h, color);
     }
 
     #[inline]
@@ -1148,7 +1313,7 @@ impl Canvas {
             let i = y as usize * self.width + x as usize;
             if depth > self.depth[i] {
                 self.depth[i] = depth;
-                self.pixels[i] = color;
+                self.write_opaque(i, color);
             }
         }
     }
@@ -1158,7 +1323,7 @@ impl Canvas {
         if x >= 0 && y >= 0 && x < self.width as i32 && y < self.height as i32 {
             let i = y as usize * self.width + x as usize;
             if depth > self.depth[i] {
-                self.pixels[i] = blend_rgb(self.pixels[i], color, alpha);
+                self.blend_over_idx(i, color, alpha);
             }
         }
     }
@@ -1178,14 +1343,25 @@ impl Canvas {
         let major = if steep { dy.abs() } else { dx.abs() };
         let steps = major.ceil().max(1.0) as usize;
         for i in 0..=steps {
-            if dashed && (i / 6) % 2 == 1 {
+            if dashed && (i / (6.0 * self.render_scale) as usize) % 2 == 1 {
                 continue;
             }
             let t = i as f32 / steps as f32;
             let x = a[0] + dx * t;
             let y = a[1] + dy * t;
             let z = a[2] + dz * t;
-            if steep {
+            if self.render_scale > 1.0 {
+                // Widen the line in the minor direction before box filtering.
+                let (major, minor) = if steep { (y, x) } else { (x, y) };
+                let lo = minor - self.render_scale * 0.5;
+                let hi = minor + self.render_scale * 0.5;
+                for p in lo.floor() as i32..hi.ceil() as i32 {
+                    let coverage = hi.min(p as f32 + 1.0) - lo.max(p as f32);
+                    let major = major.floor() as i32;
+                    let (px, py) = if steep { (p, major) } else { (major, p) };
+                    self.blend_if_closer(px, py, z, color, coverage);
+                }
+            } else if steep {
                 let py = y.floor() as i32;
                 let fx = x - 0.5;
                 let px = fx.floor() as i32;
@@ -1207,8 +1383,8 @@ impl Canvas {
         if !cx.is_finite() || !cy.is_finite() || !radius.is_finite() || radius <= 0.0 {
             return;
         }
-        let r_out = radius + 3.0;
-        let r_in = (radius + 0.6).max(0.0);
+        let r_out = radius + 3.0 * self.render_scale;
+        let r_in = (radius + 0.6 * self.render_scale).max(0.0);
         let min_x = (cx - r_out - 1.0).floor().max(0.0);
         let max_x = (cx + r_out + 1.0).ceil().min((self.width - 1) as f32);
         let min_y = (cy - r_out - 1.0).floor().max(0.0);
@@ -1227,7 +1403,7 @@ impl Canvas {
                     let alpha = cov_in.min(cov_out);
                     if alpha > 0.0 {
                         let idx = y as usize * self.width + x as usize;
-                        self.pixels[idx] = blend_rgb(self.pixels[idx], color, alpha);
+                        self.blend_over_idx(idx, color, alpha);
                     }
                 }
             }
@@ -1285,7 +1461,7 @@ impl Canvas {
                     let nz = (1.0 - nx * nx - ny * ny).max(0.0).sqrt();
                     let mut color = shade_surface(rgb, nx, ny, nz, theme, matte);
                     if fixed_mark {
-                        let cov = fixed_overlay_coverage(nx, ny, radius);
+                        let cov = fixed_overlay_coverage(nx, ny, radius / self.render_scale);
                         if cov > 0.0 {
                             color = blend_rgb(color, cross_col, cov);
                         }
@@ -1320,7 +1496,7 @@ impl Canvas {
                 let nz_avg = nz_sum * inv_hits;
                 let mut color = shade_surface(rgb, nx_avg, ny_avg, nz_avg, theme, matte);
                 if fixed_mark {
-                    let cov = fixed_overlay_coverage(nx_avg, ny_avg, radius);
+                    let cov = fixed_overlay_coverage(nx_avg, ny_avg, radius / self.render_scale);
                     if cov > 0.0 {
                         color = blend_rgb(color, cross_col, cov);
                     }
@@ -1465,19 +1641,31 @@ impl Canvas {
     }
 
     pub fn arrow(&mut self, start: Point, tip: Point, rgb: [u8; 3], theme: Theme) {
+        self.arrow_scaled(start, tip, rgb, theme, 1.0);
+    }
+
+    fn arrow_scaled(&mut self, start: Point, tip: Point, rgb: [u8; 3], theme: Theme, rs: f32) {
         let dx = tip[0] - start[0];
         let dy = tip[1] - start[1];
         let dz = tip[2] - start[2];
         let len = (dx * dx + dy * dy + dz * dz).sqrt();
-        if len < 4.0 {
+        if len < 4.0 * rs {
             return;
         }
-        let head_frac = (14.0 / len).clamp(0.22, 0.45);
+        let head_frac = (14.0 * rs / len).clamp(0.22, 0.45);
         let neck: Point = std::array::from_fn(|j| start[j] + (tip[j] - start[j]) * (1.0 - head_frac));
-        let shaft_r = (len * 0.05).clamp(2.0, 4.0);
+        let shaft_r = (len * 0.05).clamp(2.0 * rs, 4.0 * rs);
         let head_r = shaft_r * 2.3;
         self.tapered_cylinder(start, neck, shaft_r, shaft_r, rgb, theme, false);
-        self.tapered_cylinder(neck, tip, head_r, 0.2, rgb, theme, false);
+        self.tapered_cylinder(neck, tip, head_r, 0.2 * rs, rgb, theme, false);
+    }
+
+    fn scene_arrow(&mut self, start: Point, tip: Point, rgb: [u8; 3], theme: Theme) {
+        if self.render_scale == 1.0 {
+            self.arrow(start, tip, rgb, theme);
+        } else {
+            self.arrow_scaled(start, tip, rgb, theme, self.render_scale);
+        }
     }
 
     fn draw_isosurface(&mut self, mesh: &IsoMesh, view: &View, opts: &RenderOptions<'_>) {
@@ -1515,7 +1703,7 @@ impl Canvas {
                 self.line_dashed(p1, p2, col, false);
                 self.line_dashed(p2, p0, col, false);
             }
-            if mesh.has_color_map {
+            if mesh.has_color_map && opts.show_colorbar {
                 self.draw_color_scale_bar(
                     mesh.color_min,
                     mesh.color_max,
@@ -1599,18 +1787,16 @@ impl Canvas {
                 for px in 0..w {
                     let idx = row + px;
                     if self.iso_z0[idx].is_finite() {
-                        let mut col = self.pixels[idx];
                         if self.iso_z1[idx].is_finite() {
-                            col = blend_rgb(col, self.iso_c1[idx], self.iso_a1[idx] * 0.68);
+                            self.blend_over_idx(idx, self.iso_c1[idx], self.iso_a1[idx] * 0.68);
                         }
-                        col = blend_rgb(col, self.iso_c0[idx], self.iso_a0[idx]);
-                        self.pixels[idx] = col;
+                        self.blend_over_idx(idx, self.iso_c0[idx], self.iso_a0[idx]);
                     }
                 }
             }
         }
 
-        if mesh.has_color_map {
+        if mesh.has_color_map && opts.show_colorbar {
             self.draw_color_scale_bar(
                 mesh.color_min,
                 mesh.color_max,
@@ -1631,23 +1817,24 @@ impl Canvas {
         theme: Theme,
         bottom_inset: usize,
     ) {
-        let bar_w = 184i32;
-        let bar_h = 12i32;
-        let pad_x = 16i32;
-        let x0 = (self.width as i32 - bar_w - pad_x).max(8);
-        let y0 = (self.height.saturating_sub(bottom_inset) as i32 - 34).max(8);
+        let s = self.render_scale.round().max(1.0) as i32;
+        let bar_w = 184 * s;
+        let bar_h = 12 * s;
+        let pad_x = 16 * s;
+        let x0 = (self.width as i32 - bar_w - pad_x).max(8 * s);
+        let y0 = (self.height.saturating_sub(bottom_inset) as i32 - 34 * s).max(8 * s);
         let (panel_bg, border, fg, muted) = match theme {
             Theme::Light => (0xfafbfd_u32, 0xcfd7e0_u32, 0x1f2937_u32, 0x526071_u32),
             Theme::Dark => (0x1c2736_u32, 0x3a4c64_u32, 0xe6edf5_u32, 0x9fb0c5_u32),
         };
-        self.fill_rect(x0 - 8, y0 - 16, bar_w + 16, bar_h + 38, panel_bg);
-        self.stroke_rect(x0 - 8, y0 - 16, bar_w + 16, bar_h + 38, border);
+        self.fill_rect(x0 - 8 * s, y0 - 16 * s, bar_w + 16 * s, bar_h + 38 * s, panel_bg);
+        self.stroke_rect(x0 - 8 * s, y0 - 16 * s, bar_w + 16 * s, bar_h + 38 * s, border);
         let title = if flipped {
             format!("{} (-V)", colormap.label())
         } else {
             colormap.label().to_string()
         };
-        draw_text(self, x0, y0 - 12, &title, muted, 1);
+        draw_text(self, x0, y0 - 12 * s, &title, muted, s);
         for dx in 0..bar_w {
             let t = dx as f32 / (bar_w - 1).max(1) as f32;
             let [r, g, b] = colormap.sample(t);
@@ -1665,9 +1852,9 @@ impl Canvas {
         };
         let lo_txt = fmt(cmin);
         let hi_txt = fmt(cmax);
-        draw_text(self, x0, y0 + bar_h + 5, &lo_txt, fg, 1);
-        let hw = text_width(&hi_txt, 1);
-        draw_text(self, x0 + bar_w - hw, y0 + bar_h + 5, &hi_txt, fg, 1);
+        draw_text(self, x0, y0 + bar_h + 5 * s, &lo_txt, fg, s);
+        let hw = text_width(&hi_txt, s);
+        draw_text(self, x0 + bar_w - hw, y0 + bar_h + 5 * s, &hi_txt, fg, s);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1755,8 +1942,9 @@ impl Canvas {
                         (base_opacity + (1.0 - base_opacity) * 0.42 * fresnel).clamp(0.15, 0.96)
                     };
                     let z0 = self.iso_z0[idx];
+                    let peel_gap = 1.25 * self.render_scale;
                     if z > z0 {
-                        if z0.is_finite() && (z - z0) > 1.25 && z0 > self.iso_z1[idx] {
+                        if z0.is_finite() && (z - z0) > peel_gap && z0 > self.iso_z1[idx] {
                             self.iso_z1[idx] = z0;
                             self.iso_c1[idx] = self.iso_c0[idx];
                             self.iso_a1[idx] = self.iso_a0[idx];
@@ -1764,14 +1952,14 @@ impl Canvas {
                         self.iso_z0[idx] = z;
                         self.iso_c0[idx] = color;
                         self.iso_a0[idx] = alpha;
-                    } else if (z0 - z) > 1.25 && z > self.iso_z1[idx] {
+                    } else if (z0 - z) > peel_gap && z > self.iso_z1[idx] {
                         self.iso_z1[idx] = z;
                         self.iso_c1[idx] = color;
                         self.iso_a1[idx] = alpha;
                     }
                 } else {
                     self.depth[idx] = z;
-                    self.pixels[idx] = color;
+                    self.write_opaque(idx, color);
                 }
             }
         }
@@ -1779,11 +1967,12 @@ impl Canvas {
 
     fn draw_orientation_axes(&mut self, view: &View, theme: Theme, bottom_inset: usize) {
         let usable_h = self.height.saturating_sub(bottom_inset).max(1);
-        let margin = 52.0_f32
+        let rs = self.render_scale;
+        let margin = (52.0 * rs)
             .min(self.width as f32 * 0.25)
             .min(usable_h as f32 * 0.25);
         let origin = [margin, usable_h as f32 - margin, 1.0e5_f32];
-        let axis_len = (margin * 0.60).clamp(14.0, 34.0);
+        let axis_len = (margin * 0.60).clamp(14.0 * rs, 34.0 * rs);
         let unit_axes: [Point; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
         let mut items: [(usize, Point); 3] = std::array::from_fn(|idx| {
             let [rx, ry, rz] = view.rotate_vec(unit_axes[idx]);
@@ -1799,14 +1988,14 @@ impl Canvas {
         items.sort_by(|a, b| a.1[2].total_cmp(&b.1[2]));
         for (idx, tip) in items {
             let rgb = theme.axis_rgb(idx);
-            self.cylinder(origin, tip, 2.2, rgb, theme);
-            self.sphere(tip, 4.5, rgb, theme);
+            self.cylinder(origin, tip, 2.2 * rs, rgb, theme);
+            self.sphere(tip, 4.5 * rs, rgb, theme);
         }
         let hub_rgb = match theme {
             Theme::Light => [92, 104, 120],
             Theme::Dark => [160, 174, 192],
         };
-        self.sphere(origin, 3.8, hub_rgb, theme);
+        self.sphere(origin, 3.8 * rs, hub_rgb, theme);
     }
 
     fn draw_badge_rect(&mut self, rect: UiRect, text: &str, theme: Theme, accent: u32) {
@@ -1819,7 +2008,8 @@ impl Canvas {
         };
         self.fill_rect(rect.x, rect.y, rect.w, rect.h, bg);
         self.stroke_rect(rect.x, rect.y, rect.w, rect.h, accent);
-        draw_text(self, rect.x + 5, rect.y + 3, text, fg, 1);
+        let s = self.render_scale.round().max(1.0) as i32;
+        draw_text(self, rect.x + 5 * s, rect.y + 3 * s, text, fg, s);
     }
 
     fn draw_polyline_overlay(&mut self, pts: &[Point], color: u32, thick: bool) {
@@ -1832,8 +2022,8 @@ impl Canvas {
                 let dy = p1[1] - p0[1];
                 let len = dx.hypot(dy);
                 if len > 1e-4 {
-                    let nx = -dy / len * 0.75;
-                    let ny = dx / len * 0.75;
+                    let nx = -dy / len * 0.75 * self.render_scale;
+                    let ny = dx / len * 0.75 * self.render_scale;
                     self.line_dashed(
                         [p0[0] + nx, p0[1] + ny, 5.0e4],
                         [p1[0] + nx, p1[1] + ny, 5.0e4],
@@ -1862,7 +2052,7 @@ impl Canvas {
                 if d <= r + 0.5 {
                     let alpha = (r + 0.5 - d).clamp(0.0, 1.0);
                     let idx = y as usize * self.width + x as usize;
-                    self.pixels[idx] = blend_rgb(self.pixels[idx], color, alpha);
+                    self.blend_over_idx(idx, color, alpha);
                 }
             }
         }
@@ -1948,7 +2138,19 @@ impl Canvas {
     }
 
     pub fn draw(&mut self, frame: &DisplayFrame, view: &View, opts: &RenderOptions<'_>) {
-        self.pixels.fill(opts.theme.background());
+        self.transparent_active = opts.transparent;
+        if opts.transparent {
+            self.pixels.fill(0);
+            self.premul.resize(self.width * self.height, [0.0; 4]);
+            self.premul.fill([0.0; 4]);
+        } else {
+            if !self.premul.is_empty() {
+                self.premul = Vec::new();
+            }
+            self.pixels.fill(opts.theme.background());
+        }
+        let rs = opts.render_scale.max(1.0);
+        self.render_scale = rs;
         self.depth.fill(f32::NEG_INFINITY);
 
         let w = self.width;
@@ -1991,7 +2193,7 @@ impl Canvas {
             .collect();
 
         if opts.mode == DisplayMode::BallAndStick {
-            let bond_r = (view.scale * BOND_RADIUS_ANGSTROM).clamp(1.2, 28.0);
+            let bond_r = (view.scale * BOND_RADIUS_ANGSTROM).clamp(1.2 * rs, 28.0 * rs);
             let mut half_bonds: Vec<(f32, Point, Point, [u8; 3], bool)> =
                 Vec::with_capacity(frame.bonds.len() * 2);
             for bond in &frame.bonds {
@@ -2066,7 +2268,7 @@ impl Canvas {
                         opts.top_inset,
                         opts.bottom_inset,
                     );
-                    self.arrow(p_start, p_tip, opts.theme.spin_rgb(m >= 0.0), opts.theme);
+                    self.scene_arrow(p_start, p_tip, opts.theme.spin_rgb(m >= 0.0), opts.theme);
                 }
             }
         }
@@ -2092,7 +2294,7 @@ impl Canvas {
                 let tip_world: Point =
                     std::array::from_fn(|j| atom.position[j] + arrow_scale * disp[j]);
                 let tip = view.project(tip_world, w, h, opts.top_inset, opts.bottom_inset);
-                self.arrow(start, tip, arrow_col, opts.theme);
+                self.scene_arrow(start, tip, arrow_col, opts.theme);
             }
         }
 
@@ -2144,7 +2346,7 @@ impl Canvas {
                         let text = format!("{d:.3} \u{00C5}");
                         let ra = view.scale * display_radius(a.covalent_radius, opts.mode);
                         let rb = view.scale * display_radius(b.covalent_radius, opts.mode);
-                        let placement = place_distance_label(
+                        let placement = place_distance_label_scaled(
                             pa,
                             pb,
                             ra,
@@ -2155,6 +2357,7 @@ impl Canvas {
                             h,
                             opts.top_inset,
                             opts.bottom_inset,
+                            rs,
                         );
                         if let Some((l0, l1)) = placement.leader {
                             self.line_dashed(
@@ -2212,7 +2415,7 @@ impl Canvas {
                                 view.project(mid_world, w, h, opts.top_inset, opts.bottom_inset)
                             });
                         let text = format!("{ang:.2}\u{00B0}");
-                        let placement = place_angle_label(
+                        let placement = place_angle_label_scaled(
                             pa,
                             pb,
                             pc,
@@ -2226,6 +2429,7 @@ impl Canvas {
                             h,
                             opts.top_inset,
                             opts.bottom_inset,
+                            rs,
                         );
                         if let Some((l0, l1)) = placement.leader {
                             self.line_dashed(
@@ -2316,7 +2520,7 @@ impl Canvas {
                             );
                             // Crisp thick 3D dihedral arc and endpoint indicator
                             self.draw_polyline_overlay(&proj_pts, sel_col, true);
-                            self.draw_arc_endpoint_dot(arm1_s[0], arm1_s[1], 2.8, sel_col);
+                            self.draw_arc_endpoint_dot(arm1_s[0], arm1_s[1], 2.8 * rs, sel_col);
 
                             let radii = [
                                 view.scale * display_radius(a.covalent_radius, opts.mode),
@@ -2325,7 +2529,7 @@ impl Canvas {
                                 view.scale * display_radius(d.covalent_radius, opts.mode),
                             ];
                             let text = format!("{phi:.2}\u{00B0}");
-                            let placement = place_dihedral_label(
+                            let placement = place_dihedral_label_scaled(
                                 [pa, pb, pc, pd],
                                 radii,
                                 center_s,
@@ -2336,6 +2540,7 @@ impl Canvas {
                                 h,
                                 opts.top_inset,
                                 opts.bottom_inset,
+                                rs,
                             );
                             if let Some((l0, l1)) = placement.leader {
                                 self.line_dashed(
@@ -2353,7 +2558,9 @@ impl Canvas {
             }
         }
 
-        self.draw_orientation_axes(view, opts.theme, opts.bottom_inset);
+        if opts.show_axes {
+            self.draw_orientation_axes(view, opts.theme, opts.bottom_inset);
+        }
     }
 }
 

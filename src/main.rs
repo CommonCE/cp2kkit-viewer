@@ -4,6 +4,7 @@ mod elements;
 mod formats;
 mod json;
 mod molden;
+mod png;
 mod render;
 mod scene;
 mod toolbar;
@@ -56,6 +57,61 @@ struct CliOptions {
     show_arrows: Option<bool>,
     show_help: bool,
     show_version: bool,
+    render_png: Option<PathBuf>,
+    width: Option<usize>,
+    height: Option<usize>,
+    supersample: usize,
+    transparent: bool,
+    view_axis: Option<usize>,
+    rot_deg: Option<[f32; 3]>,
+    zoom: Option<f32>,
+    frame_one_based: Option<usize>,
+    mode_one_based: Option<usize>,
+    phase_deg: Option<f32>,
+    iso_style: Option<IsoStyle>,
+    iso_opacity: Option<f32>,
+    show_colorbar: bool,
+    show_axes: bool,
+    overwrite: bool,
+}
+
+const MAX_EXPORT_DIMENSION: usize = 8192;
+const MAX_RENDER_PIXELS: usize = 36_000_000;
+
+fn checked_render_size((w, h): (usize, usize), ss: usize) -> Result<(usize, usize), String> {
+    if !(1..=MAX_EXPORT_DIMENSION).contains(&w) || !(1..=MAX_EXPORT_DIMENSION).contains(&h) {
+        return Err("PNG width and height must be in 1..=8192".into());
+    }
+    if !matches!(ss, 1 | 2 | 4) {
+        return Err("--supersample must be 1, 2, or 4".into());
+    }
+    let (rw, rh) = (w * ss, h * ss);
+    if !rw.checked_mul(rh).is_some_and(|n| n <= MAX_RENDER_PIXELS) {
+        return Err("Supersampled PNG exceeds 36,000,000 render pixels; reduce dimensions or --supersample".into());
+    }
+    Ok((rw, rh))
+}
+
+fn finite_float(option: &str, value: &str) -> Result<f32, String> {
+    value.parse::<f32>().ok().filter(|v| v.is_finite())
+        .ok_or_else(|| format!("{option} requires a finite number, got {value:?}"))
+}
+
+fn positive_integer(option: &str, value: &str, max: usize) -> Result<usize, String> {
+    value.parse::<usize>().ok().filter(|v| (1..=max).contains(v))
+        .ok_or_else(|| format!("{option} requires an integer in 1..={max}, got {value:?}"))
+}
+
+fn parse_rotation(value: &str) -> Result<[f32; 3], String> {
+    let mut components = value.split(',');
+    let [Some(rx), Some(ry), Some(rz), None] = std::array::from_fn(|_| components.next()) else {
+        return Err("--rot requires three comma-separated angles in degrees: RX,RY,RZ".into());
+    };
+    Ok([
+        finite_float("--rot", rx.trim())?,
+        finite_float("--rot", ry.trim())?,
+        finite_float("--rot", rz.trim())?,
+    ])
 }
 
 fn parse_args<I>(args: I) -> Result<CliOptions, String>
@@ -85,6 +141,22 @@ where
         show_arrows: None,
         show_help: false,
         show_version: false,
+        render_png: None,
+        width: None,
+        height: None,
+        supersample: 1,
+        transparent: false,
+        view_axis: None,
+        rot_deg: None,
+        zoom: None,
+        frame_one_based: None,
+        mode_one_based: None,
+        phase_deg: None,
+        iso_style: None,
+        iso_opacity: None,
+        show_colorbar: true,
+        show_axes: true,
+        overwrite: false,
     };
     let mut iter = args.into_iter();
     while let Some(arg) = iter.next() {
@@ -97,6 +169,59 @@ where
             return Ok(opts);
         } else if arg == "--smoke-test" {
             opts.smoke_test = true;
+        } else if arg == "--render-png" {
+            let path = iter.next().filter(|p| !p.is_empty()).ok_or("--render-png requires a non-empty path")?;
+            opts.render_png = Some(PathBuf::from(path));
+        } else if arg == "--transparent" {
+            opts.transparent = true;
+        } else if arg == "--no-colorbar" {
+            opts.show_colorbar = false;
+        } else if arg == "--no-axes" {
+            opts.show_axes = false;
+        } else if arg == "--overwrite" {
+            opts.overwrite = true;
+        } else if let Some(rotation) = s.strip_prefix("--rot=") {
+            opts.rot_deg = Some(parse_rotation(rotation)?);
+        } else if matches!(s.as_ref(), "--width" | "--height" | "--supersample" | "--view-axis"
+            | "--rot" | "--zoom" | "--frame" | "--mode-index" | "--phase" | "--iso-style" | "--iso-opacity") {
+            let value = iter.next().ok_or_else(|| format!("missing value after {s}"))?;
+            let value = value.to_string_lossy();
+            match s.as_ref() {
+                "--width" => opts.width = Some(positive_integer(&s, &value, MAX_EXPORT_DIMENSION)?),
+                "--height" => opts.height = Some(positive_integer(&s, &value, MAX_EXPORT_DIMENSION)?),
+                "--supersample" => {
+                    opts.supersample = match value.parse::<usize>() {
+                        Ok(n @ (1 | 2 | 4)) => n,
+                        _ => return Err("--supersample must be 1, 2, or 4".into()),
+                    };
+                }
+                "--view-axis" => opts.view_axis = Some(match value.to_ascii_lowercase().as_str() {
+                    "x" => 0,
+                    "y" => 1,
+                    "z" => 2,
+                    _ => return Err("--view-axis must be x, y, or z".into()),
+                }),
+                "--rot" => opts.rot_deg = Some(parse_rotation(&value)?),
+                "--zoom" => {
+                    let zoom = finite_float(&s, &value)?;
+                    if zoom <= 0.0 {
+                        return Err("--zoom must be positive".into());
+                    }
+                    opts.zoom = Some(zoom);
+                }
+                "--frame" => opts.frame_one_based = Some(positive_integer(&s, &value, usize::MAX)?),
+                "--mode-index" => opts.mode_one_based = Some(positive_integer(&s, &value, usize::MAX)?),
+                "--phase" => opts.phase_deg = Some(finite_float(&s, &value)?),
+                "--iso-style" => opts.iso_style = Some(IsoStyle::parse(&value)?),
+                "--iso-opacity" => {
+                    let opacity = finite_float(&s, &value)?;
+                    if !(0.15..=0.96).contains(&opacity) {
+                        return Err("--iso-opacity must be in 0.15..=0.96".into());
+                    }
+                    opts.iso_opacity = Some(opacity);
+                }
+                _ => unreachable!(),
+            }
         } else if arg == "--dark" {
             opts.theme = Theme::Dark;
         } else if arg == "--light" {
@@ -219,6 +344,10 @@ where
     if opts.cube_length_unit.is_some() && opts.cube_path.is_none() && opts.input_path.is_none() {
         return Err("--cube-length-unit requires a primary CUBE path".to_string());
     }
+    if opts.render_png.is_some() && opts.smoke_test {
+        return Err("--render-png cannot be combined with --smoke-test".into());
+    }
+    checked_render_size((opts.width.unwrap_or(DEFAULT_WIDTH), opts.height.unwrap_or(DEFAULT_HEIGHT)), opts.supersample)?;
     Ok(opts)
 }
 
@@ -227,12 +356,28 @@ fn usage_text() -> &'static str {
 [--cell FILE] [--cube FILE] [--cube-length-unit bohr|angstrom] [--color-cube FILE] [--colormap rainbow|rwb|coolwarm|viridis|plasma|inferno] \
 [--flip-color-sign] [--iso VAL] [--iso-sign pos|both|neg] [--no-iso] [--no-spins] [--mode ball|space|atoms] \
 [--light|--dark] [--boundary X0:X1,Y0:Y1,Z0:Z1] [--no-cell] [--bond-scale F] [--bond-pair A-B=MIN:MAX] \
-[--no-bond A-B] [--fixed 1-180] [--hide-fixed] [--arrows|--no-arrows] [--smoke-test] [-V|--version] [-h|--help]"
+[--no-bond A-B] [--fixed 1-180] [--hide-fixed] [--arrows|--no-arrows] [--smoke-test] [-V|--version] [-h|--help]\n\n\
+PNG export (no X11 window with --render-png):\n\
+  --render-png PATH    Render a PNG and exit; cannot be combined with --smoke-test\n\
+  --width W --height H Output dimensions, each 1..=8192 (headless default: 1280x860)\n\
+  --supersample N      Render at 1x (default), 2x, or 4x; at most 36,000,000 render pixels\n\
+  --transparent        Export an RGBA PNG with a transparent background\n\
+  --overwrite          Replace a regular output file; never replace input files or symlinks\n\
+  --view-axis x|y|z    Align the initial camera\n\
+  --rot RX,RY,RZ       Rotate after alignment, in degrees (also --rot=RX,RY,RZ)\n\
+  --zoom F             Multiply the fitted camera scale by a positive factor\n\
+  --frame N            Select a trajectory frame (one-based)\n\
+  --mode-index N       Select a vibration mode (one-based)\n\
+  --phase DEG          Set the vibration phase in degrees\n\
+  --iso-style smooth|solid|wireframe\n\
+  --iso-opacity F      Set smooth isosurface opacity (0.15..=0.96)\n\
+  --no-colorbar        Omit the mapped isosurface color scale\n\
+  --no-axes            Omit the orientation axes"
 }
 
 fn version_text() -> String {
     let name = option_env!("CARGO_PKG_NAME").unwrap_or("cp2kkit-viewer");
-    let version = option_env!("CARGO_PKG_VERSION").unwrap_or("0.1.0");
+    let version = option_env!("CARGO_PKG_VERSION").unwrap_or("0.2.0");
     format!("{name} {version}")
 }
 
@@ -486,6 +631,53 @@ fn update_selection(selected: &mut Vec<usize>, hit: Option<usize>) -> bool {
     }
 }
 
+fn apply_cli_camera(view: &mut View, opts: &CliOptions) {
+    if let Some(axis) = opts.view_axis {
+        view.align_axis(axis);
+    }
+    if let Some([rx, ry, rz]) = opts.rot_deg {
+        view.step_rotate(0, rx);
+        view.step_rotate(1, ry);
+        view.step_rotate(2, rz);
+    }
+    if let Some(zoom) = opts.zoom {
+        view.multiply_scale(zoom);
+    }
+}
+
+fn render_offscreen_png(
+    display: &DisplayFrame,
+    view: &View,
+    source_viewport: (usize, usize),
+    export_size: (usize, usize),
+    supersample: usize,
+    mut opts: RenderOptions<'_>,
+) -> Result<Vec<u8>, String> {
+    let (w, h) = export_size;
+    let (rw, rh) = checked_render_size(export_size, supersample)?;
+    let mut export_view = *view;
+    let mut factor = supersample as f32;
+    if export_size != source_viewport {
+        factor *= w.min(h) as f32 / source_viewport.0.min(source_viewport.1).max(1) as f32;
+    }
+    export_view.scale *= factor;
+    export_view.pan_x *= factor;
+    export_view.pan_y *= factor;
+    opts.top_inset = 0;
+    opts.bottom_inset = 0;
+    opts.render_scale = supersample as f32;
+    let pixels = {
+        let mut canvas = Canvas::with_size(rw, rh);
+        canvas.draw(display, &export_view, &opts);
+        if opts.transparent { canvas.to_rgba_bytes(supersample) } else { canvas.to_rgb_bytes(supersample) }
+    };
+    if opts.transparent {
+        png::encode_png_rgba(w as u32, h as u32, &pixels)
+    } else {
+        png::encode_png_rgb(w as u32, h as u32, &pixels)
+    }
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
     let opts = parse_args(std::env::args_os().skip(1))
         .map_err(|msg| format!("{msg}\n{}", usage_text()))?;
@@ -496,6 +688,12 @@ fn main() -> Result<(), Box<dyn Error>> {
     if opts.show_version {
         println!("{}", version_text());
         return Ok(());
+    }
+
+    let protected_inputs: Vec<PathBuf> = [&opts.input_path, &opts.cell_path, &opts.cube_path, &opts.color_cube_path]
+        .into_iter().flatten().cloned().collect();
+    if let Some(path) = &opts.render_png {
+        png::validate_export_target(path, opts.overwrite, &protected_inputs)?;
     }
 
     let mut scene = match &opts.input_path {
@@ -529,13 +727,31 @@ fn main() -> Result<(), Box<dyn Error>> {
         if let Some(vis) = opts.show_iso {
             s.visible = vis;
         }
+        if let Some(style) = opts.iso_style {
+            s.style = style;
+        }
+        if let Some(opacity) = opts.iso_opacity {
+            s.opacity = opacity;
+        }
         s.flip_color_sign = opts.flip_color_sign;
         s.colormap = opts.colormap;
         s
     });
 
-    let mut frame_idx = 0usize;
-    let mut mode_idx = 0usize;
+    let mut frame_idx = opts.frame_one_based.unwrap_or(1) - 1;
+    if frame_idx >= scene.frames.len() {
+        return Err(format!("--frame {} is out of range ({} frames)", frame_idx + 1, scene.frames.len()).into());
+    }
+    let mut mode_idx = opts.mode_one_based.unwrap_or(1) - 1;
+    if let Some(mode) = opts.mode_one_based {
+        if scene.modes.is_empty() {
+            return Err("--mode-index requires a scene with vibration modes".into());
+        }
+        if mode_idx >= scene.modes.len() {
+            return Err(format!("--mode-index {mode} is out of range ({} modes)", scene.modes.len()).into());
+        }
+    }
+    let mut phase = opts.phase_deg.unwrap_or(0.0).to_radians();
     let mut display_mode = opts.mode;
     let mut theme = opts.theme;
     let mut show_cell = opts.show_cell;
@@ -576,6 +792,40 @@ fn main() -> Result<(), Box<dyn Error>> {
     };
     let mut selected: Vec<usize> = Vec::new();
 
+    if let Some(path) = &opts.render_png {
+        let size = (opts.width.unwrap_or(DEFAULT_WIDTH), opts.height.unwrap_or(DEFAULT_HEIGHT));
+        let mut view = View::fit_frame(&display, size.0, size.1, show_cell);
+        apply_cli_camera(&mut view, &opts);
+        let ropts = RenderOptions {
+            transparent: opts.transparent,
+            render_scale: 1.0,
+            show_axes: opts.show_axes,
+            show_colorbar: opts.show_colorbar,
+            mode: display_mode,
+            theme,
+            top_inset: 0,
+            bottom_inset: 0,
+            show_cell,
+            dim_fixed,
+            show_spins,
+            active_mode: scene.modes.get(mode_idx),
+            phase_offset: phase.sin(),
+            amplitude,
+            show_arrows,
+            iso_mesh: iso_settings.filter(|s| s.visible).map(|_| &iso_mesh),
+            iso_style: iso_settings.map_or(IsoStyle::Smooth, |s| s.style),
+            iso_opacity: iso_settings.map_or(DEFAULT_ISO_OPACITY, |s| s.opacity),
+            iso_flip_sign: iso_settings.is_some_and(|s| s.flip_color_sign),
+            iso_colormap: iso_settings.map_or(ColorMap::Rainbow, |s| s.colormap),
+            selected: &selected,
+        };
+        let bytes = render_offscreen_png(&display, &view, size, size, opts.supersample, ropts)?;
+        png::write_png_safely(path, &bytes, opts.overwrite, &protected_inputs)?;
+        println!("Wrote {} ({}x{}, {}, ss={})", path.display(), size.0, size.1,
+            if opts.transparent { "RGBA" } else { "RGB" }, opts.supersample);
+        return Ok(());
+    }
+
     let title = window_title(
         &scene,
         frame_idx,
@@ -599,6 +849,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         viewport_height(canvas.height()),
         show_cell,
     );
+    apply_cli_camera(&mut view, &opts);
+    let mut export_notice: Option<(String, Instant)> = None;
     let mut left_mouse: Option<(f32, f32)> = None;
     let mut press_origin: Option<(f32, f32)> = None;
     let mut dragged_rot = false;
@@ -612,7 +864,6 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut playing = opts.smoke_test;
     let mut redraw = true;
     let mut present = true;
-    let mut phase = 0.0_f32;
     let mut last = Instant::now();
     let mut last_present = last;
     let mut last_frame_step = last;
@@ -622,6 +873,11 @@ fn main() -> Result<(), Box<dyn Error>> {
     while window.is_open() {
         let now = Instant::now();
         let mut title_dirty = false;
+        let mut export_requested = None;
+        if export_notice.as_ref().is_some_and(|(_, until)| now >= *until) {
+            export_notice = None;
+            redraw = true;
+        }
 
         let (win_w, win_h) = window.get_size();
         if win_w > 0 && win_h > 0 && canvas.resize(win_w, win_h) {
@@ -653,6 +909,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
         last = now;
 
+        let shift_held = window.is_key_down(Key::LeftShift) || window.is_key_down(Key::RightShift);
         let mut pending_action: Option<ToolbarAction> = None;
         if toolbar.is_editing() {
             let pressed_keys = window.get_keys_pressed(KeyRepeat::Yes);
@@ -670,6 +927,9 @@ fn main() -> Result<(), Box<dyn Error>> {
                 } else {
                     break;
                 }
+            }
+            if window.is_key_pressed(Key::P, KeyRepeat::No) {
+                pending_action = Some(ToolbarAction::ExportPng { transparent: shift_held || opts.transparent });
             }
             if window.is_key_pressed(Key::Space, KeyRepeat::No) {
                 pending_action = Some(ToolbarAction::TogglePlay);
@@ -791,8 +1051,6 @@ fn main() -> Result<(), Box<dyn Error>> {
             redraw = true;
         }
 
-        let shift_held =
-            window.is_key_down(Key::LeftShift) || window.is_key_down(Key::RightShift);
         let ctrl_held =
             window.is_key_down(Key::LeftCtrl) || window.is_key_down(Key::RightCtrl);
         let left_down = window.get_mouse_down(MouseButton::Left);
@@ -880,6 +1138,10 @@ fn main() -> Result<(), Box<dyn Error>> {
                     && let Some((mx, my)) = press_origin
                 {
                     let ropts = RenderOptions {
+                        transparent: false,
+                        render_scale: 1.0,
+                        show_axes: true,
+                        show_colorbar: true,
                         mode: display_mode,
                         theme,
                         top_inset: TOOLBAR_HEIGHT,
@@ -945,6 +1207,10 @@ fn main() -> Result<(), Box<dyn Error>> {
 
         if let Some(act) = pending_action {
             match act {
+                ToolbarAction::ExportPng { transparent } => {
+                    export_requested = Some(transparent);
+                    redraw = true;
+                }
                 ToolbarAction::AlignAxis(axis) => {
                     redraw |= view.align_axis(axis);
                 }
@@ -1192,6 +1458,10 @@ fn main() -> Result<(), Box<dyn Error>> {
         if redraw {
             let active_mode = scene.modes.get(mode_idx);
             let ropts = RenderOptions {
+                transparent: false,
+                render_scale: 1.0,
+                show_axes: opts.show_axes,
+                show_colorbar: opts.show_colorbar,
                 mode: display_mode,
                 theme,
                 top_inset: TOOLBAR_HEIGHT,
@@ -1210,6 +1480,30 @@ fn main() -> Result<(), Box<dyn Error>> {
                 iso_colormap: iso_settings.map_or(ColorMap::Rainbow, |s| s.colormap),
                 selected: &selected,
             };
+            if let Some(transparent) = export_requested {
+                let result = (|| -> Result<PathBuf, String> {
+                    let cwd = std::env::current_dir().map_err(|e| format!("Cannot get current directory: {e}"))?;
+                    let path = png::next_non_clobbering_export_path(opts.input_path.as_deref(), &cwd)?;
+                    png::validate_export_target(&path, false, &protected_inputs)?;
+                    let viewport = (canvas.width(), viewport_height(canvas.height()));
+                    let size = (opts.width.unwrap_or(viewport.0), opts.height.unwrap_or(viewport.1));
+                    let bytes = render_offscreen_png(&display, &view, viewport, size, opts.supersample,
+                        RenderOptions { transparent, ..ropts })?;
+                    png::write_png_safely(&path, &bytes, false, &protected_inputs)?;
+                    Ok(path)
+                })();
+                let notice = match result {
+                    Ok(path) => {
+                        println!("Wrote {}", path.display());
+                        format!("Wrote {}", path.file_name().unwrap_or(path.as_os_str()).to_string_lossy())
+                    }
+                    Err(error) => {
+                        eprintln!("PNG export failed: {error}");
+                        format!("PNG export failed: {error}")
+                    }
+                };
+                export_notice = Some((notice, Instant::now() + Duration::from_secs(5)));
+            }
             canvas.draw(&display, &view, &ropts);
             let has_fixed_atoms = scene.frames[frame_idx].atoms.iter().any(|a| a.fixed);
             let (primary, secondary, highlight) = format_status_bar(
@@ -1223,9 +1517,13 @@ fn main() -> Result<(), Box<dyn Error>> {
                 show_fixed,
                 dim_fixed,
             );
+            let (primary, secondary, highlight) = match &export_notice {
+                Some((notice, _)) => (notice.as_str(), "", true),
+                None => (primary.as_str(), secondary.as_str(), highlight),
+            };
             canvas.draw_status_bar(
-                &primary,
-                &secondary,
+                primary,
+                secondary,
                 theme,
                 highlight,
                 !selected.is_empty(),
@@ -1280,6 +1578,64 @@ mod tests {
     use crate::render::clip_line_to_viewport;
     use crate::scene::parse_index_spec;
     use std::collections::HashSet;
+
+    #[test]
+    fn parses_png_and_initial_scene_options() {
+        let parse = |args: &[&str]| parse_args(args.iter().copied().map(OsString::from));
+        let opts = parse(&[
+            "--render-png", "figure.png", "--width", "1920", "--height", "1200",
+            "--supersample", "2", "--transparent", "--view-axis", "Y", "--rot", "30,-45,15",
+            "--zoom", "1.25", "--frame", "2", "--mode-index", "3", "--phase", "-90",
+            "--iso-style", "WiReFrAmE", "--iso-opacity", "0.75", "--no-colorbar", "--no-axes",
+            "--overwrite",
+        ]).unwrap();
+        assert_eq!(opts.render_png, Some(PathBuf::from("figure.png")));
+        assert_eq!((opts.width, opts.height, opts.supersample), (Some(1920), Some(1200), 2));
+        assert!(opts.transparent && opts.overwrite && !opts.show_colorbar && !opts.show_axes);
+        assert_eq!((opts.view_axis, opts.rot_deg, opts.zoom), (Some(1), Some([30.0, -45.0, 15.0]), Some(1.25)));
+        assert_eq!((opts.frame_one_based, opts.mode_one_based, opts.phase_deg), (Some(2), Some(3), Some(-90.0)));
+        assert_eq!((opts.iso_style, opts.iso_opacity), (Some(IsoStyle::Wireframe), Some(0.75)));
+        assert_eq!(parse(&["--rot=-30,0,2"]).unwrap().rot_deg, Some([-30.0, 0.0, 2.0]));
+        assert_eq!(parse(&["--iso-style", "sOLId"]).unwrap().iso_style, Some(IsoStyle::Solid));
+        assert_eq!(parse(&["--iso-style", "smooth"]).unwrap().iso_style, Some(IsoStyle::Smooth));
+        let defaults = parse(&[]).unwrap();
+        assert!(defaults.render_png.is_none() && !defaults.transparent && !defaults.overwrite);
+        assert!(defaults.show_axes && defaults.show_colorbar);
+        assert_eq!(defaults.supersample, 1);
+    }
+
+    #[test]
+    fn rejects_invalid_png_and_initial_scene_options() {
+        let invalid: &[&[&str]] = &[
+            &["--render-png"], &["--render-png", ""], &["--render-png", "x.png", "--smoke-test"],
+            &["--width", "0"], &["--height", "8193"], &["--width", "1.2"],
+            &["--width", "8192", "--height", "8192"], &["--width", "8192", "--supersample", "4"],
+            &["--supersample", "3"], &["--view-axis", "w"], &["--rot", "0,1"], &["--rot=0,1,2,3"],
+            &["--rot=NaN,0,0"], &["--rot=0,inf,0"], &["--zoom", "-1"], &["--zoom", "0"],
+            &["--zoom", "NaN"], &["--zoom", "inf"], &["--frame", "0"], &["--mode-index", "0"],
+            &["--phase", "inf"], &["--phase", "NaN"], &["--iso-style", "glass"],
+            &["--iso-opacity", "NaN"], &["--iso-opacity", "0.149"], &["--iso-opacity", "0.961"],
+        ];
+        for args in invalid {
+            assert!(parse_args(args.iter().copied().map(OsString::from)).is_err(), "accepted {args:?}");
+        }
+    }
+
+    #[test]
+    fn display_menu_appends_both_png_exports_after_optional_rows() {
+        for (modes, spins) in [(0, false), (2, true)] {
+            let mut toolbar = Toolbar::new(false, None, modes, None, false, spins);
+            let first_export = 6 + usize::from(modes > 0) + usize::from(spins);
+            for (row, transparent) in [(first_export, false), (first_export + 1, true)] {
+                assert_eq!(toolbar.click(50.0, 20.0).1, None);
+                assert_eq!(toolbar.open_menu(), OpenMenu::Display);
+                let y = (TOOLBAR_HEIGHT + 18 + row * 28) as f32;
+                assert!(toolbar.contains_point(50.0, y));
+                assert_eq!(toolbar.click(50.0, y).1, Some(ToolbarAction::ExportPng { transparent }));
+                assert_eq!(toolbar.open_menu(), OpenMenu::None);
+            }
+        }
+    }
 
     #[test]
     fn cordero_2008_radii_and_vesta_palette_are_consistent() {
@@ -1438,6 +1794,10 @@ mod tests {
         let mut canvas = Canvas::with_size(800, 600);
         let view = View::fit_frame(&disp, 800, viewport_height(600), true);
         let ropts_cell = RenderOptions {
+            transparent: false,
+            render_scale: 1.0,
+            show_axes: true,
+            show_colorbar: true,
             mode: DisplayMode::BallAndStick,
             theme: Theme::Light,
             top_inset: TOOLBAR_HEIGHT,
@@ -1598,6 +1958,10 @@ mod tests {
         let mut view = View::fit_frame(&disp, w, viewport_height(h), true);
         view.align_axis(2);
         let ropts = RenderOptions {
+            transparent: false,
+            render_scale: 1.0,
+            show_axes: true,
+            show_colorbar: true,
             mode: DisplayMode::BallAndStick,
             theme: Theme::Light,
             top_inset: TOOLBAR_HEIGHT,
@@ -2348,6 +2712,10 @@ mod tests {
         let mut canvas = Canvas::with_size(640, 480);
         let view = View::fit_frame(&disp, 640, viewport_height(480), true);
         let base_ropts = RenderOptions {
+            transparent: false,
+            render_scale: 1.0,
+            show_axes: true,
+            show_colorbar: true,
             mode: DisplayMode::BallAndStick,
             theme: Theme::Light,
             top_inset: TOOLBAR_HEIGHT,
@@ -2626,6 +2994,10 @@ ENDMDL
         let mut canvas = Canvas::with_size(640, 480);
         let view = View::fit_frame(&disp, 640, viewport_height(480), true);
         let ropts_spins = RenderOptions {
+            transparent: false,
+            render_scale: 1.0,
+            show_axes: true,
+            show_colorbar: true,
             mode: DisplayMode::BallAndStick,
             theme: Theme::Light,
             top_inset: TOOLBAR_HEIGHT,

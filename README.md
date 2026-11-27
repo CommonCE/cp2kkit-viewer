@@ -1,4 +1,4 @@
-# cp2kkit Linux X11 viewer
+# cp2kkit-viewer
 
 This standalone Rust viewer (`cp2kkit-viewer`) is a lightweight read-only
 structure, vibrational-mode, and volumetric-field inspector designed to work
@@ -43,7 +43,8 @@ runs calculations; all input files are opened read-only.
 ## Build and run
 
 Build with Rust 1.88+ (`edition = "2024"`), Cargo and a C compiler. Run on
-Linux with `libX11` and a reachable X11 display (including XWayland on WSLg):
+Linux with `libX11`. Interactive mode needs a reachable X11 display (including
+XWayland on WSLg); headless PNG export does not need `DISPLAY`:
 
 ```sh
 # Build the release binary
@@ -158,19 +159,59 @@ on `PATH`, set `CP2KKIT_VIEWER`, or pass `--viewer PATH`.
   - **`T`**: toggle `Light` (VESTA-like) / `Dark` theme
   - **`1` / `2` / `3`**: align along +X / +Y / +Z
   - **`R`**: reset view and auto-fit; **`C`**: clear selection; **`Esc`**: close window
+  - **`P`**: export a PNG of the current view (transparent if launched with `--transparent`).
+    **`Shift+P`** always exports with transparency. The **Display ▾** menu has
+    **Export PNG** (opaque) and **Export PNG (alpha)** (transparent).
 
 The renderer uses pure software drawing with a depth buffer and subpixel edge
 anti-aliasing; it does not require OpenGL or Vulkan. The window defaults to
 1280×860 and resizes at native 1:1 pixel resolution (`ScaleMode::UpperLeft`),
 avoiding aspect-ratio stretching. Native Wayland, Windows and macOS are not
-targets of this prototype.
+supported targets.
+
+## PNG export
+
+Render directly to PNG without an X11 display. No toolbar or status bar is
+included in either headless or interactive exports.
+
+```sh
+DISPLAY= cargo run --release --locked -- --render-png demo.png
+DISPLAY= cp2kkit-viewer density.cube --render-png density.png \
+  --width 2400 --height 1600 --supersample 2 --transparent \
+  --view-axis z --rot 30,-45,15 --iso-style smooth --iso-opacity 0.55 --no-axes
+```
+
+| Option | Effect |
+| --- | --- |
+| `--render-png PATH` | Render once and exit without opening a window; incompatible with `--smoke-test`. |
+| `--width W`, `--height H` | Output dimensions in pixels, each 1–8192. Headless defaults: 1280×860. Interactive exports default to the current scene viewport size. |
+| `--supersample N` | Render at 1× (default), 2×, or 4× per dimension, then downsample to the requested output size. The render buffer is capped at 36 million pixels. |
+| `--transparent` | Export RGBA instead of RGB. Antialiased edges and translucent surfaces are composited without baking in the theme background. |
+| `--view-axis x\|y\|z` | Align the initial camera along the selected axis. |
+| `--rot RX,RY,RZ` | Rotate about the screen axes in X, Y, Z order, in degrees, after any axis alignment. `--rot=RX,RY,RZ` also works. |
+| `--zoom F` | Multiply the fitted camera scale by a finite positive factor. |
+| `--frame N` | Select a one-based trajectory frame. |
+| `--mode-index N` | Select a one-based vibration mode by list position, not mode ID. |
+| `--phase DEG` | Set the starting vibration phase in degrees (default: 0). |
+| `--iso-style smooth\|solid\|wireframe` | Set the initial isosurface style. |
+| `--iso-opacity F` | Set the smooth isosurface opacity (0.15–0.96). |
+| `--no-colorbar` | Omit the color scale for a mapped isosurface. |
+| `--no-axes` | Omit the orientation axes. |
+| `--overwrite` | Allow headless export to replace an existing regular file. Input files and symlinks are never overwritten. |
+
+Interactive exports use the current view and scene state, including selections,
+and save to the working directory as `<input-stem>-view-001.png` (or
+`cp2kkit-viewer-001.png` without an input file). They skip occupied names and
+never overwrite. Large supersampled exports may take noticeable time and memory,
+especially with smooth isosurfaces.
 
 ## Tests
 
 ```sh
-cargo test --locked --manifest-path viewer/Cargo.toml
-cargo run --locked --manifest-path viewer/Cargo.toml -- --smoke-test
+cargo test --locked
+cargo run --locked -- --smoke-test
 ```
 
-The smoke check opens a window, submits three frames and exits. It does not
-verify visual appearance, interactive input, or SSH X11 forwarding performance.
+The PNG integration tests run with `DISPLAY` empty. The smoke check requires a
+display: it opens a window, submits three frames, and exits. It does not verify
+visual appearance, interactive input, or SSH X11 forwarding performance.

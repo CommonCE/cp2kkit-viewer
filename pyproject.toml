@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "cp2kkit-viewer"
-version = "0.1.0"
+version = "0.2.0"
 description = "Lightweight read-only Linux X11 viewer for structures, vibrational modes, and volumetric CUBE fields"
 readme = "README.md"
 requires-python = ">=3.10"

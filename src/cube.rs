@@ -69,6 +69,15 @@ pub enum IsoStyle {
 }
 
 impl IsoStyle {
+    pub fn parse(spec: &str) -> Result<Self, String> {
+        match spec.to_ascii_lowercase().as_str() {
+            "smooth" => Ok(Self::Smooth),
+            "solid" => Ok(Self::Solid),
+            "wireframe" => Ok(Self::Wireframe),
+            _ => Err("invalid --iso-style (expected smooth, solid, or wireframe)".into()),
+        }
+    }
+
     pub fn next(self) -> Self {
         match self {
             Self::Smooth => Self::Solid,

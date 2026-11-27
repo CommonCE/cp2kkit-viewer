@@ -40,6 +40,7 @@ pub enum ToolbarAction {
     SetIsoSign(IsoSign),
     SetIsoValue(f32),
     ScaleIsoValue(f32),
+    ExportPng { transparent: bool },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -78,6 +79,8 @@ enum ControlId {
     ItemFit,
     ItemArrows,
     ItemSpins,
+    ItemExportPng,
+    ItemExportPngTransparent,
     // Boundary dropdown items
     BndEnable,
     BndMin(usize),
@@ -319,7 +322,7 @@ impl Toolbar {
         match self.open_menu {
             OpenMenu::None => None,
             OpenMenu::Display => {
-                let rows = 6 + usize::from(self.has_modes()) + usize::from(self.has_spins);
+                let rows = 8 + usize::from(self.has_modes()) + usize::from(self.has_spins);
                 Some(UiRect {
                     x: 10,
                     y: TOOLBAR_HEIGHT as i32,
@@ -498,6 +501,8 @@ impl Toolbar {
                 if self.has_spins {
                     items.push((ControlId::ItemSpins, ""));
                 }
+                items.push((ControlId::ItemExportPng, ""));
+                items.push((ControlId::ItemExportPngTransparent, ""));
                 for (idx, (id, label)) in items.into_iter().enumerate() {
                     list.push(ControlSpec {
                         id,
@@ -1119,6 +1124,12 @@ impl Toolbar {
                     }
                     ControlId::ItemArrows => Some(ToolbarAction::ToggleArrows),
                     ControlId::ItemSpins => Some(ToolbarAction::ToggleSpins),
+                    ControlId::ItemExportPng | ControlId::ItemExportPngTransparent => {
+                        self.open_menu = OpenMenu::None;
+                        Some(ToolbarAction::ExportPng {
+                            transparent: id == ControlId::ItemExportPngTransparent,
+                        })
+                    }
                     ControlId::BndEnable => {
                         self.boundary_enabled = !self.boundary_enabled;
                         Some(ToolbarAction::SetBoundary(self.active_boundary()))
@@ -1488,6 +1499,8 @@ impl Toolbar {
                                 "S",
                                 true,
                             ),
+                            ControlId::ItemExportPng => ("Export PNG".into(), "P", true),
+                            ControlId::ItemExportPngTransparent => ("Export PNG (alpha)".into(), "S+P", true),
                             _ => (String::new(), "", false),
                         };
                         let col = if enabled { text_col } else { muted_col };
