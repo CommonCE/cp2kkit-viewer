@@ -71,6 +71,23 @@ pub fn lookup(symbol: &str) -> Option<&'static ElementStyle> {
     ELEMENTS.iter().find(|entry| entry.symbol == symbol)
 }
 
+pub fn lookup_ignore_ascii_case(symbol: &str) -> Option<&'static ElementStyle> {
+    ELEMENTS.iter().find(|entry| entry.symbol.eq_ignore_ascii_case(symbol))
+}
+
+pub fn lookup_by_atomic_number(z: usize) -> Option<&'static ElementStyle> {
+    z.checked_sub(1).and_then(|index| ELEMENTS.get(index))
+}
+
+pub(crate) fn infer_from_label(label: &str) -> Option<&'static ElementStyle> {
+    let prefix = label
+        .split_once(['_', '-'])
+        .map_or(label, |(prefix, _)| prefix)
+        .trim_end_matches(|c: char| c.is_ascii_digit());
+    // Element table symbols are all nonempty ASCII letters.
+    lookup_ignore_ascii_case(prefix)
+}
+
 pub fn style_or_fallback(symbol: &str) -> ElementStyle {
     lookup(symbol).copied().unwrap_or(FALLBACK_STYLE)
 }

@@ -1,6 +1,9 @@
 use crate::cube::{ColorMap, IsoMesh, IsoStyle, format_iso_value};
 use crate::elements::{DisplayMode, display_radius};
-use crate::scene::{DisplayFrame, Point, VibrationMode, cell_corners};
+use crate::scene::{
+    DisplayFrame, MAX_PERIODIC_BOND_SEGMENTS, MAX_TOTAL_PERIODIC_BOND_SEGMENTS, Point,
+    VibrationMode, cell_corners, invert_cell_f64, split_periodic_bond_segments,
+};
 
 pub const DEFAULT_WIDTH: usize = 1280;
 pub const DEFAULT_HEIGHT: usize = 860;
@@ -544,7 +547,7 @@ fn pick_best_placement(
 }
 
 const BOND_RADIUS_ANGSTROM: f32 = 0.105;
-const MIN_SCALE: f32 = 4.0;
+const MIN_SCALE: f32 = 1e-3;
 const MAX_SCALE: f32 = 900.0;
 
 // Unit light vector (top-left-front) and corresponding Blinn-Phong half-vector
@@ -659,6 +662,11 @@ impl Theme {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DrawStats {
+    pub bonds_truncated: bool,
+}
+
 pub struct RenderOptions<'a> {
     pub transparent: bool,
     pub render_scale: f32,
@@ -751,8 +759,19 @@ fn default_rotation() -> [Point; 3] {
 }
 
 impl View {
+    #[allow(dead_code)] // Atom/cell-only compatibility wrapper.
     pub fn fit_frame(
         frame: &DisplayFrame,
+        width: usize,
+        view_height: usize,
+        include_full_cell: bool,
+    ) -> Self {
+        Self::fit_frame_with_iso(frame, None, width, view_height, include_full_cell)
+    }
+
+    pub fn fit_frame_with_iso(
+        frame: &DisplayFrame,
+        iso_mesh: Option<&IsoMesh>,
         width: usize,
         view_height: usize,
         include_full_cell: bool,
@@ -764,11 +783,11 @@ impl View {
             rot: default_rotation(),
             scale: 100.0,
         };
-        view.refit_preserving_orientation(frame, width, view_height, include_full_cell);
+        view.refit_preserving_orientation_with_iso(frame, iso_mesh, width, view_height, include_full_cell);
         view
     }
 
-    /// Re-centers and rescales the camera to tightly fit `frame` without resetting rotation.
+    #[allow(dead_code)] // Atom/cell-only compatibility wrapper.
     pub fn refit_preserving_orientation(
         &mut self,
         frame: &DisplayFrame,
@@ -776,7 +795,22 @@ impl View {
         view_height: usize,
         include_full_cell: bool,
     ) {
-        let (center, radius) = frame.bounds(include_full_cell);
+        self.refit_preserving_orientation_with_iso(frame, None, width, view_height, include_full_cell);
+    }
+
+    /// Re-centers and rescales the camera around the frame and visible mesh without resetting rotation.
+    pub fn refit_preserving_orientation_with_iso(
+        &mut self,
+        frame: &DisplayFrame,
+        iso_mesh: Option<&IsoMesh>,
+        width: usize,
+        view_height: usize,
+        include_full_cell: bool,
+    ) {
+        let (center, radius) = match iso_mesh {
+            Some(mesh) => frame.bounds_with_iso(include_full_cell, Some(mesh)),
+            None => frame.bounds(include_full_cell),
+        };
         self.refit_to_bounds(center, radius, width, view_height);
     }
 
@@ -792,6 +826,23 @@ impl View {
         self.pan_x = 0.0;
         self.pan_y = 0.0;
         self.scale = (target_px / radius.max(0.75)).clamp(MIN_SCALE, MAX_SCALE);
+    }
+
+    /// Returns true if the bounding sphere `(center, radius)` projects completely
+    /// inside the usable viewport `[0, width] x [0, view_height]`.
+    pub fn bounds_fit_viewport(
+        &self,
+        center: Point,
+        radius: f32,
+        width: usize,
+        view_height: usize,
+    ) -> bool {
+        let [sx, sy, _] = self.project(center, width, view_height, 0, 0);
+        let r_px = self.scale * radius.max(0.0);
+        sx - r_px >= 0.0
+            && sx + r_px <= width as f32
+            && sy - r_px >= 0.0
+            && sy + r_px <= view_height as f32
     }
 
     fn rotate_vec(&self, v: Point) -> Point {
@@ -2137,7 +2188,8 @@ impl Canvas {
         }
     }
 
-    pub fn draw(&mut self, frame: &DisplayFrame, view: &View, opts: &RenderOptions<'_>) {
+    pub fn draw(&mut self, frame: &DisplayFrame, view: &View, opts: &RenderOptions<'_>) -> DrawStats {
+        let mut bonds_truncated = false;
         self.transparent_active = opts.transparent;
         if opts.transparent {
             self.pixels.fill(0);
@@ -2193,13 +2245,21 @@ impl Canvas {
             .collect();
 
         if opts.mode == DisplayMode::BallAndStick {
+            bonds_truncated = frame.bonds_truncated;
             let bond_r = (view.scale * BOND_RADIUS_ANGSTROM).clamp(1.2 * rs, 28.0 * rs);
             let mut half_bonds: Vec<(f32, Point, Point, [u8; 3], bool)> =
                 Vec::with_capacity(frame.bonds.len() * 2);
+            let inv_cell = if frame.bonds.iter().any(|bond| bond.shift != [0; 3]) {
+                frame.cell.as_ref().and_then(invert_cell_f64)
+            } else {
+                None
+            };
+            let mut remaining_segments = MAX_TOTAL_PERIODIC_BOND_SEGMENTS;
             for bond in &frame.bonds {
-                let pa = projected[bond.a];
-                let pb = projected[bond.b];
-                let mid: Point = std::array::from_fn(|j| 0.5 * (pa[j] + pb[j]));
+                if remaining_segments == 0 && bond.shift != [0; 3] {
+                    bonds_truncated = true;
+                    continue;
+                }
                 let a = &frame.atoms[bond.a];
                 let b = &frame.atoms[bond.b];
                 let dim_a = opts.dim_fixed && a.fixed;
@@ -2214,8 +2274,32 @@ impl Canvas {
                 } else {
                     b.rgb
                 };
-                half_bonds.push((0.5 * (pa[2] + mid[2]), pa, mid, col_a, dim_a));
-                half_bonds.push((0.5 * (mid[2] + pb[2]), mid, pb, col_b, dim_b));
+                if bond.shift == [0; 3] {
+                    let pa = projected[bond.a];
+                    let pb = projected[bond.b];
+                    let mid: Point = std::array::from_fn(|j| 0.5 * (pa[j] + pb[j]));
+                    half_bonds.push((0.5 * (pa[2] + mid[2]), pa, mid, col_a, dim_a));
+                    half_bonds.push((0.5 * (mid[2] + pb[2]), mid, pb, col_b, dim_b));
+                } else if let (Some(cell), Some(inv_cell)) = (&frame.cell, &inv_cell) {
+                    let pos_a = displaced_position(a.position, a.source_index, opts.active_mode, eff_offset);
+                    let pos_b = displaced_position(b.position, b.source_index, opts.active_mode, eff_offset);
+                    let (segments, seg_truncated) = split_periodic_bond_segments(
+                        pos_a,
+                        pos_b,
+                        bond.shift,
+                        cell,
+                        inv_cell,
+                        remaining_segments.min(MAX_PERIODIC_BOND_SEGMENTS),
+                    );
+                    remaining_segments -= segments.len();
+                    bonds_truncated |= seg_truncated;
+                    for (w0, w1, is_first_half) in segments {
+                        let p0 = view.project(w0, w, h, opts.top_inset, opts.bottom_inset);
+                        let p1 = view.project(w1, w, h, opts.top_inset, opts.bottom_inset);
+                        let (col, matte) = if is_first_half { (col_a, dim_a) } else { (col_b, dim_b) };
+                        half_bonds.push((0.5 * (p0[2] + p1[2]), p0, p1, col, matte));
+                    }
+                }
             }
             half_bonds.sort_by(|a, b| a.0.total_cmp(&b.0));
             for (_, p0, p1, rgb, matte) in half_bonds {
@@ -2561,6 +2645,7 @@ impl Canvas {
         if opts.show_axes {
             self.draw_orientation_axes(view, opts.theme, opts.bottom_inset);
         }
+        DrawStats { bonds_truncated }
     }
 }
 

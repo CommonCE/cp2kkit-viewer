@@ -1,10 +1,10 @@
 use crate::elements;
-use crate::scene::{Atom, Frame, Point, Scene};
+use crate::scene::{Atom, BOHR_TO_ANGSTROM_F64, Frame, Point, Scene};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 
-const BOHR_TO_ANGSTROM: f32 = 0.529_177_249;
+const CIF_SITE_MERGE_TOL_ANGSTROM: f64 = 0.02;
 
 pub fn load_poscar_file(path: &Path) -> Result<Scene, String> {
     let text = fs::read_to_string(path)
@@ -92,10 +92,8 @@ fn cell_from_parameters(lengths: [f64; 3], angles: [f64; 3], ctx: &str) -> Resul
     Ok(cell)
 }
 
-fn frac_to_cart(frac: [f64; 3], cell: &[[f64; 3]; 3]) -> Point {
-    std::array::from_fn(|k| {
-        (frac[0] * cell[0][k] + frac[1] * cell[1][k] + frac[2] * cell[2][k]) as f32
-    })
+fn frac_to_cart(frac: [f64; 3], cell: &[[f64; 3]; 3]) -> [f64; 3] {
+    std::array::from_fn(|k| frac[0] * cell[0][k] + frac[1] * cell[1][k] + frac[2] * cell[2][k])
 }
 
 fn cell_f64_to_f32(cell: &[[f64; 3]; 3]) -> [Point; 3] {
@@ -248,7 +246,7 @@ pub fn parse_poscar_str(title: &str, text: &str) -> Result<Scene, String> {
             parse_f64_token(fields[2], "POSCAR coordinate")?,
         ];
         let pos: Point = if is_direct {
-            frac_to_cart(coords, &cell)
+            frac_to_cart(coords, &cell).map(|v| v as f32)
         } else {
             std::array::from_fn(|k| (coords[k] * scale[k]) as f32)
         };
@@ -289,6 +287,7 @@ pub fn parse_poscar_str(title: &str, text: &str) -> Result<Scene, String> {
         modes: Vec::new(),
         cube: None,
         color_cube: None,
+        source_paths: Vec::new(),
     })
 }
 
@@ -386,11 +385,10 @@ pub fn parse_gjf_str(title: &str, text: &str) -> Result<Scene, String> {
             tv_vectors.push(coords);
         } else {
             let symbol = if let Ok(z) = base_label.parse::<usize>() {
-                if (1..=elements::ELEMENTS.len()).contains(&z) {
-                    elements::ELEMENTS[z - 1].symbol.to_string()
-                } else {
-                    return Err(format!("invalid GJF atomic number {base_label:?}"));
-                }
+                elements::lookup_by_atomic_number(z)
+                    .ok_or_else(|| format!("invalid GJF atomic number {base_label:?}"))?
+                    .symbol
+                    .to_string()
             } else {
                 elements::lookup(base_label)
                     .ok_or_else(|| format!("unsupported GJF atom label {sym_tok:?}"))?
@@ -432,58 +430,66 @@ pub fn parse_gjf_str(title: &str, text: &str) -> Result<Scene, String> {
         modes: Vec::new(),
         cube: None,
         color_cube: None,
+        source_paths: Vec::new(),
     })
 }
 
-fn has_gjf_keyword_option(route_lower: &str, keyword: &str, bad_vals: &[&str]) -> bool {
-    let needle = format!("{keyword}=");
-    let mut rest = route_lower;
-    while let Some(pos) = rest.find(&needle) {
-        let after = &rest[pos + needle.len()..];
-        let trimmed = after.trim_start();
-        let val_chunk = if let Some(inner) = trimmed.strip_prefix('(') {
-            inner.split(')').next().unwrap_or(inner)
-        } else {
-            trimmed.split_whitespace().next().unwrap_or("")
-        };
-        for item in val_chunk.split([',', ' ', '\t']) {
-            let tok = item.trim();
-            if bad_vals.contains(&tok) {
-                return true;
+// An unclosed parenthesized option carries its contents in Err so geometry
+// checks can still detect forbidden options in it.
+fn gjf_keyword_options<'a>(
+    route_lower: &'a str,
+    keyword: &'a str,
+) -> impl Iterator<Item = Result<&'a str, &'a str>> {
+    route_lower.match_indices(keyword).filter_map(move |(pos, _)| {
+        if pos > 0 {
+            let prev = route_lower.as_bytes()[pos - 1];
+            if prev.is_ascii_alphanumeric() || matches!(prev, b'_' | b'-') {
+                return None;
             }
         }
-        rest = after;
-    }
-    false
+        let suffix = route_lower[pos + keyword.len()..].trim_start();
+        let after_eq = suffix.strip_prefix('=').map(str::trim_start);
+        if let Some(inner) = after_eq.unwrap_or(suffix).strip_prefix('(') {
+            Some(inner.split_once(')').map(|(options, _)| options).ok_or(inner))
+        } else {
+            after_eq.map(|value| Ok(value.split_whitespace().next().unwrap_or("")))
+        }
+    })
+}
+
+fn gjf_option_tokens(options: &str) -> impl Iterator<Item = &str> {
+    options.split(|c: char| c == ',' || c.is_whitespace()).filter(|tok| !tok.is_empty())
+}
+
+fn has_gjf_keyword_option(route_lower: &str, keyword: &str, bad_vals: &[&str]) -> bool {
+    gjf_keyword_options(route_lower, keyword).any(|options| {
+        gjf_option_tokens(options.unwrap_or_else(|inner| inner)).any(|tok| bad_vals.contains(&tok))
+    })
 }
 
 fn parse_gjf_unit_factor(route_lower: &str) -> Result<f64, String> {
-    let mut rest = route_lower;
-    while let Some(pos) = rest.find("units") {
-        let after_kw = rest[pos + 5..].trim_start();
-        if let Some(after_eq) = after_kw.strip_prefix('=') {
-            let trimmed = after_eq.trim_start();
-            let val_chunk = if let Some(inner) = trimmed.strip_prefix('(') {
-                inner.split(')').next().unwrap_or(inner)
-            } else {
-                trimmed.split_whitespace().next().unwrap_or("")
+    let mut factor = None;
+    for options in gjf_keyword_options(route_lower, "units") {
+        let options = options.map_err(|_| "unclosed GJF Units option list".to_string())?;
+        let mut count = 0usize;
+        for tok in gjf_option_tokens(options) {
+            count += 1;
+            let unit = match tok {
+                "au" | "bohr" => BOHR_TO_ANGSTROM_F64,
+                "angstrom" | "ang" => 1.0,
+                "deg" | "rad" => continue,
+                other => return Err(format!("unsupported GJF coordinate unit {other:?}")),
             };
-            for item in val_chunk.split([',', ' ', '\t']) {
-                let tok = item.trim();
-                if tok.is_empty() {
-                    continue;
-                }
-                match tok {
-                    "au" | "bohr" => return Ok(BOHR_TO_ANGSTROM as f64),
-                    "angstrom" | "ang" => return Ok(1.0),
-                    "deg" | "rad" => {}
-                    other => return Err(format!("unsupported GJF coordinate unit {other:?}")),
-                }
+            if factor.is_some_and(|previous| previous != unit) {
+                return Err("conflicting GJF coordinate units".to_string());
             }
+            factor = Some(unit);
         }
-        rest = &rest[pos + 5..];
+        if count == 0 {
+            return Err("empty GJF Units option list".to_string());
+        }
     }
-    Ok(1.0)
+    Ok(factor.unwrap_or(1.0))
 }
 
 // ============================================================================
@@ -672,10 +678,12 @@ pub fn parse_cif_str(title: &str, text: &str) -> Result<Scene, String> {
                 eval_cif_sym_expr(&op[2], pt)?,
             ];
             let dup = fractional.iter().position(|old| {
-                (0..3).all(|k| {
-                    let d = (frac[k] - old[k]).abs();
-                    d.min(1.0 - d) < 1e-6
-                })
+                let df = std::array::from_fn(|k| {
+                    let d = frac[k] - old[k];
+                    d - d.round()
+                });
+                let dist2: f64 = frac_to_cart(df, &cell).into_iter().map(|d| d * d).sum();
+                dist2 < CIF_SITE_MERGE_TOL_ANGSTROM * CIF_SITE_MERGE_TOL_ANGSTROM
             });
             if let Some(dup_idx) = dup {
                 if atoms[dup_idx].symbol != symbol {
@@ -687,7 +695,7 @@ pub fn parse_cif_str(title: &str, text: &str) -> Result<Scene, String> {
             atoms.push(make_atom(
                 atoms.len() + 1,
                 &symbol,
-                frac_to_cart(frac, &cell),
+                frac_to_cart(frac, &cell).map(|v| v as f32),
                 false,
                 None,
             )?);
@@ -708,6 +716,7 @@ pub fn parse_cif_str(title: &str, text: &str) -> Result<Scene, String> {
         modes: Vec::new(),
         cube: None,
         color_cube: None,
+        source_paths: Vec::new(),
     })
 }
 
@@ -907,6 +916,40 @@ fn eval_cif_sym_expr(expr: &str, pt: [f64; 3]) -> Result<f64, String> {
 // PDB (Single-frame and multi-frame MODEL/ENDMDL trajectories)
 // ============================================================================
 
+fn normalize_element_symbol(raw: &str) -> Option<&'static str> {
+    let raw = raw.trim();
+    if !(1..=2).contains(&raw.len()) || !raw.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return None;
+    }
+    let mut norm = raw.to_ascii_lowercase();
+    norm[..1].make_ascii_uppercase();
+    elements::lookup(&norm).map(|style| style.symbol)
+}
+
+fn infer_pdb_element(raw_name: &str) -> Option<&'static str> {
+    let letters: String = raw_name.chars().filter(|c| c.is_ascii_alphabetic()).collect();
+    if letters.len() == 2 && let Some(style) = elements::lookup(&letters) {
+        return Some(style.symbol);
+    }
+    // PDB v3 four-character hydrogen names (e.g. "HG11", "HE21", "HO2'") overflow into column 13.
+    let bytes = raw_name.as_bytes();
+    if bytes.len() == 4
+        && bytes[0] == b'H'
+        && !bytes[1].is_ascii_lowercase()
+        && bytes.iter().all(|b| !b.is_ascii_whitespace())
+        && bytes[1..].iter().any(|b| b.is_ascii_digit() || matches!(b, b'\'' | b'*'))
+    {
+        return Some("H");
+    }
+    let one = letters.get(..1).and_then(normalize_element_symbol);
+    let two = letters.get(..2).and_then(normalize_element_symbol);
+    if raw_name.as_bytes()[0].is_ascii_alphabetic() {
+        two.or(one)
+    } else {
+        one.or(two)
+    }
+}
+
 pub fn parse_pdb_str(title: &str, text: &str) -> Result<Scene, String> {
     let mut frames: Vec<Frame> = Vec::new();
     let mut current_atoms: Vec<Atom> = Vec::new();
@@ -915,8 +958,8 @@ pub fn parse_pdb_str(title: &str, text: &str) -> Result<Scene, String> {
 
     for (line_idx, line) in text.lines().enumerate() {
         let line_no = line_idx + 1;
-        if line.starts_with("CRYST1") {
-            let fields: Vec<&str> = line[6..].split_whitespace().collect();
+        if let Some(record) = line.strip_prefix("CRYST1") {
+            let fields: Vec<&str> = record.split_whitespace().collect();
             if fields.len() >= 6 {
                 let lengths = [
                     parse_f64_token(fields[0], &format!("PDB CRYST1 line {line_no}"))?,
@@ -937,44 +980,33 @@ pub fn parse_pdb_str(title: &str, text: &str) -> Result<Scene, String> {
                 shared_cell = Some(c);
             }
         } else if line.starts_with("ATOM  ") || line.starts_with("HETATM") {
-            if line.len() < 54 {
-                return Err(format!("truncated PDB ATOM/HETATM record at line {line_no}"));
+            if !line.is_ascii() {
+                return Err(format!("non-ASCII PDB ATOM/HETATM record at line {line_no}"));
             }
-            let x = parse_f64_token(line[30..38].trim(), &format!("PDB line {line_no}"))? as f32;
-            let y = parse_f64_token(line[38..46].trim(), &format!("PDB line {line_no}"))? as f32;
-            let z = parse_f64_token(line[46..54].trim(), &format!("PDB line {line_no}"))? as f32;
-
-            let elem_col = if line.len() >= 78 {
-                line[76..78].trim()
-            } else {
-                ""
+            let column = |range: std::ops::Range<usize>| {
+                line.get(range).ok_or_else(|| {
+                    format!("truncated PDB ATOM/HETATM record at line {line_no}")
+                })
             };
-            let raw_sym = if !elem_col.is_empty() && elements::lookup(elem_col).is_some() {
-                elem_col.to_string()
+            let context = format!("PDB line {line_no}");
+            let x = parse_f64_token(column(30..38)?.trim(), &context)? as f32;
+            let y = parse_f64_token(column(38..46)?.trim(), &context)? as f32;
+            let z = parse_f64_token(column(46..54)?.trim(), &context)? as f32;
+
+            let elem_col = line.get(76..line.len().min(78)).map(str::trim).unwrap_or("");
+            let symbol = if elem_col.is_empty() {
+                infer_pdb_element(column(12..16)?).ok_or_else(|| {
+                    format!("unable to determine element from PDB line {line_no}: {line:?}")
+                })?
             } else {
-                // Fallback to PDB atom name columns 12..16 stripped of digits
-                let name = line[12..16].trim();
-                let letters: String = name.chars().filter(|c| c.is_ascii_alphabetic()).collect();
-                if let Some(st) = elements::lookup(&letters) {
-                    st.symbol.to_string()
-                } else if letters.len() >= 2
-                    && let Some(st) = elements::lookup(&letters[..2])
-                {
-                    st.symbol.to_string()
-                } else if let Some(first) = letters.get(..1)
-                    && let Some(st) = elements::lookup(first)
-                {
-                    st.symbol.to_string()
-                } else {
-                    return Err(format!(
-                        "unable to determine element from PDB line {line_no}: {line:?}"
-                    ));
-                }
+                normalize_element_symbol(elem_col).ok_or_else(|| {
+                    format!("invalid explicit PDB element {elem_col:?} at line {line_no}")
+                })?
             };
 
             current_atoms.push(make_atom(
                 current_atoms.len() + 1,
-                &raw_sym,
+                symbol,
                 [x, y, z],
                 false,
                 None,
@@ -1009,5 +1041,69 @@ pub fn parse_pdb_str(title: &str, text: &str) -> Result<Scene, String> {
         modes: Vec::new(),
         cube: None,
         color_cube: None,
+        source_paths: Vec::new(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn gjf(route: &str) -> Result<Scene, String> {
+        parse_gjf_str("test.gjf", &format!("# {route}\n\ntest\n\n0 1\nH 1 0 0\n"))
+    }
+
+    #[test]
+    fn gjf_accepts_route_unit_syntaxes() {
+        for route in ["Units(AU)", "Units = (Bohr, Deg)", "Units=(Bohr,Deg)", "Units=AU"] {
+            let scene = gjf(route).unwrap();
+            assert_eq!(scene.frames[0].atoms[0].position[0], BOHR_TO_ANGSTROM_F64 as f32);
+        }
+        for route in ["Units(Angstrom)", "Units(Rad,Deg)", "myunits=foo mygeom=check", "foo-units(AU) foo_geom(Check)"] {
+            let scene = gjf(route).unwrap();
+            assert_eq!(scene.frames[0].atoms[0].position[0], 1.0);
+        }
+    }
+
+    #[test]
+    fn gjf_rejects_invalid_units_and_external_geometry_options() {
+        for route in ["Units(AU,Angstrom)", "Units=AU Units=Ang"] {
+            assert!(gjf(route).unwrap_err().contains("conflicting GJF coordinate units"));
+        }
+        assert!(gjf("Units(Bohr,Foo)").unwrap_err().contains("unsupported GJF coordinate unit"));
+        assert!(gjf("Units(AU").unwrap_err().contains("unclosed GJF Units"));
+        for route in ["Units=", "Units()"] {
+            assert!(gjf(route).unwrap_err().contains("empty GJF Units"));
+        }
+        for route in ["Geom(Check)", "Geom (AllCheck)", "Geom(AllCheck)", "Geom(Connectivity)"] {
+            assert!(gjf(route).unwrap_err().contains("requires explicit Cartesian geometry"));
+        }
+    }
+
+    fn cif(symmetry: &str, sites: &str) -> Result<Scene, String> {
+        let text = format!(
+            "data_test\n_cell_length_a 10\n_cell_length_b 10\n_cell_length_c 10\n\
+             _cell_angle_alpha 90\n_cell_angle_beta 90\n_cell_angle_gamma 120\n\
+             _space_group_IT_number 1\n{symmetry}\n\
+             loop_\n_atom_site_type_symbol\n_atom_site_fract_x\n_atom_site_fract_y\n_atom_site_fract_z\n{sites}"
+        );
+        parse_cif_str("test.cif", &text)
+    }
+
+    #[test]
+    fn cif_merges_rounded_special_positions_and_periodic_images() {
+        let symmetry = "loop_\n_space_group_symop_operation_xyz\n'x,y,z'\n'-y,x-y,z'\n'y-x,-x,z'";
+        let special = cif(symmetry, "C 0.3333 0.6667 0.25").unwrap();
+        assert_eq!(special.frames[0].atoms.len(), 1);
+        let wrapped = cif("", "C 0.00001 0 0\nC 0.99999 0 0").unwrap();
+        assert_eq!(wrapped.frames[0].atoms.len(), 1);
+    }
+
+    #[test]
+    fn cif_preserves_distinct_atoms_and_rejects_overlapping_species() {
+        let h2 = cif("", "H 0 0 0\nH 0.074 0 0").unwrap();
+        assert_eq!(h2.frames[0].atoms.len(), 2);
+        let overlap = cif("", "C 0.00001 0 0\nO 0.99999 0 0").unwrap_err();
+        assert_eq!(overlap, "CIF overlapping species/disorder is unsupported");
+    }
 }

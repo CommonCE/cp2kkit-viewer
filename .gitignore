@@ -1,5 +1,21 @@
+# Rust
 /target/
+
+# Python / maturin
+build/
 dist/
+wheels/
 *.egg-info/
 __pycache__/
 *.py[cod]
+.venv/
+
+# Interactive viewer exports in working directory
+cp2kkit-viewer-[0-9][0-9][0-9].png
+*-view-[0-9][0-9][0-9].png
+
+# Editor / OS
+.DS_Store
+*.swp
+*.swo
+*~

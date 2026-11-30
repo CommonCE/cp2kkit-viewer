@@ -10,21 +10,23 @@ mod scene;
 mod toolbar;
 
 use crate::cube::{
-    ColorMap, DEFAULT_ISO_OPACITY, IsoMesh, IsoSettings, IsoSign, IsoStyle, LengthUnit, format_iso_value,
+    ColorMap, DEFAULT_ISO_OPACITY, IsoMesh, IsoSettings, IsoSign, IsoStyle, LengthUnit,
+    MAX_ISO_TRIANGLES, format_iso_value,
 };
 use crate::elements::DisplayMode;
 use crate::render::{
-    Canvas, DEFAULT_HEIGHT, DEFAULT_WIDTH, RenderOptions, STATUS_BAR_HEIGHT, Theme, View,
+    Canvas, DEFAULT_HEIGHT, DEFAULT_WIDTH, DrawStats, RenderOptions, STATUS_BAR_HEIGHT, Theme, View,
     clear_button_rect, pick_atom,
 };
 use crate::scene::{
-    BondConfig, Boundary, DisplayFrame, Scene, VibrationMode, angle_deg, dihedral_deg, distance,
+    BondConfig, Boundary, DisplayFrame, MAX_DISPLAY_ATOMS, Point, Scene, VibrationMode, angle_deg,
+    dihedral_deg, distance, has_periodic_wrap_jump,
 };
 use crate::toolbar::{DisplayMenuState, OpenMenu, TOOLBAR_HEIGHT, Toolbar, ToolbarAction};
 use minifb::{Key, KeyRepeat, MouseButton, MouseMode, ScaleMode, Window, WindowOptions};
 use std::error::Error;
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 // minifb's X11 backend ignores Expose events; periodically re-blitting the cached
@@ -377,7 +379,7 @@ PNG export (no X11 window with --render-png):\n\
 
 fn version_text() -> String {
     let name = option_env!("CARGO_PKG_NAME").unwrap_or("cp2kkit-viewer");
-    let version = option_env!("CARGO_PKG_VERSION").unwrap_or("0.2.0");
+    let version = option_env!("CARGO_PKG_VERSION").unwrap_or("0.2.1");
     format!("{name} {version}")
 }
 
@@ -443,6 +445,7 @@ fn format_status_bar(
     amplitude: f32,
     iso: Option<IsoSettings>,
     iso_truncated: bool,
+    bonds_truncated: bool,
     has_fixed_atoms: bool,
     show_fixed: bool,
     mark_fixed: bool,
@@ -592,6 +595,9 @@ fn format_status_bar(
     if display.truncated {
         right_tags.push("Capped".to_string());
     }
+    if bonds_truncated {
+        right_tags.push("Bonds capped".to_string());
+    }
     if iso.is_some_and(|s| s.visible) && iso_truncated {
         right_tags.push("Iso capped".to_string());
     }
@@ -631,6 +637,134 @@ fn update_selection(selected: &mut Vec<usize>, hit: Option<usize>) -> bool {
     }
 }
 
+fn cube_iso_visible(iso_settings: Option<IsoSettings>, cube_aligned: bool) -> bool {
+    cube_aligned && iso_settings.is_some_and(|s| s.visible)
+}
+
+fn visible_iso_mesh(
+    iso_settings: Option<IsoSettings>,
+    iso_mesh: &IsoMesh,
+    cube_aligned: bool,
+) -> Option<&IsoMesh> {
+    cube_iso_visible(iso_settings, cube_aligned).then_some(iso_mesh)
+}
+
+fn display_images_changed(prev: &DisplayFrame, next: &DisplayFrame) -> bool {
+    prev.atoms.len() != next.atoms.len()
+        || prev.atoms.iter().zip(&next.atoms).any(|(a, b)| {
+            a.shift != b.shift || a.position != b.position
+        })
+}
+
+fn frame_switch_needs_refit(
+    prev: &DisplayFrame,
+    next: &DisplayFrame,
+    prev_bounds: (Point, f32),
+    next_bounds: (Point, f32),
+    view: &View,
+    viewport: (usize, usize),
+) -> bool {
+    if prev.boundary.is_some() || next.boundary.is_some() {
+        return false;
+    }
+    let (next_center, next_radius) = next_bounds;
+    if view.bounds_fit_viewport(next_center, next_radius, viewport.0, viewport.1) {
+        return false;
+    }
+    let wrap_mode_changed = prev.periodic_cube_wrapped != next.periodic_cube_wrapped;
+    let atom_shift_jumped = prev.atoms.len() != next.atoms.len()
+        || prev
+            .atoms
+            .iter()
+            .zip(&next.atoms)
+            .any(|(a, b)| a.shift != b.shift && distance(a.position, b.position) > 0.05);
+    if wrap_mode_changed && atom_shift_jumped {
+        return true;
+    }
+    if !has_periodic_wrap_jump(prev, next) {
+        return false;
+    }
+    let (prev_center, prev_radius) = prev_bounds;
+    distance(prev_center, next_center) > 0.5 * prev_radius.max(next_radius)
+}
+
+fn format_interactive_export_messages(
+    path: &Path,
+    iso_capped: bool,
+    atoms_truncated: bool,
+    bonds_truncated: bool,
+    iso_omitted_notice: Option<&str>,
+) -> (String, Vec<String>, String) {
+    let mut warnings = Vec::new();
+    if iso_capped {
+        warnings.push(format!("Warning: PNG export includes an isosurface truncated at the {MAX_ISO_TRIANGLES}-triangle limit"));
+    }
+    if atoms_truncated {
+        warnings.push(format!("Warning: PNG export includes an atom display truncated at the {MAX_DISPLAY_ATOMS}-atom limit"));
+    }
+    if bonds_truncated {
+        warnings.push("Warning: PNG export has a capped bond display; bond display may be incomplete".to_string());
+    }
+    let mut tags = Vec::new();
+    if iso_capped || atoms_truncated || bonds_truncated {
+        tags.push("truncated");
+    }
+    if let Some(reason) = iso_omitted_notice {
+        warnings.push(format!("Warning: PNG export omitted isosurface ({reason})"));
+        tags.push("isosurface omitted: frame mismatch");
+    }
+    let suffix = if tags.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", tags.join(", "))
+    };
+    let stdout_line = format!("Wrote {}{suffix}", path.display());
+    let file_name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy();
+    let status_notice = format!("Wrote {file_name}{suffix}");
+    (stdout_line, warnings, status_notice)
+}
+
+fn active_bond_cfg(opts: &CliOptions, mode: DisplayMode) -> Option<&BondConfig> {
+    (mode == DisplayMode::BallAndStick).then_some(&opts.bond_cfg)
+}
+
+fn rebuild_for_frame(
+    scene: &mut Scene,
+    frame_idx: usize,
+    boundary: Option<Boundary>,
+    bond_cfg: Option<&BondConfig>,
+    show_fixed: bool,
+    iso_settings: Option<IsoSettings>,
+    was_aligned: bool,
+) -> (DisplayFrame, Option<IsoMesh>, bool, Option<String>) {
+    let prev_periodic = scene.cube.as_ref().is_some_and(|c| c.periodic);
+    let (cube_aligned, mismatch_notice) = match scene.sync_cube_for_frame(frame_idx) {
+        Ok(()) => (true, None),
+        Err(_) => (
+            false,
+            Some(format!(
+                "CUBE hidden on frame {}/{}: atoms do not align with attached grid",
+                frame_idx + 1,
+                scene.frames.len()
+            )),
+        ),
+    };
+    let now_periodic = scene.cube.as_ref().is_some_and(|c| c.periodic);
+    let iso_visible = cube_iso_visible(iso_settings, cube_aligned);
+    let new_iso = if iso_visible && (!was_aligned || now_periodic != prev_periodic) {
+        match (&scene.cube, iso_settings) {
+            (Some(cube), Some(settings)) => {
+                Some(cube.extract_isosurface(settings, boundary, scene.color_cube.as_ref()))
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let display = scene.build_display_with_bonds(frame_idx, boundary, bond_cfg, show_fixed, iso_visible);
+    (display, new_iso, cube_aligned, mismatch_notice)
+}
+
 fn apply_cli_camera(view: &mut View, opts: &CliOptions) {
     if let Some(axis) = opts.view_axis {
         view.align_axis(axis);
@@ -652,7 +786,7 @@ fn render_offscreen_png(
     export_size: (usize, usize),
     supersample: usize,
     mut opts: RenderOptions<'_>,
-) -> Result<Vec<u8>, String> {
+) -> Result<(Vec<u8>, DrawStats), String> {
     let (w, h) = export_size;
     let (rw, rh) = checked_render_size(export_size, supersample)?;
     let mut export_view = *view;
@@ -666,16 +800,22 @@ fn render_offscreen_png(
     opts.top_inset = 0;
     opts.bottom_inset = 0;
     opts.render_scale = supersample as f32;
-    let pixels = {
+    let (pixels, draw_stats) = {
         let mut canvas = Canvas::with_size(rw, rh);
-        canvas.draw(display, &export_view, &opts);
-        if opts.transparent { canvas.to_rgba_bytes(supersample) } else { canvas.to_rgb_bytes(supersample) }
+        let draw_stats = canvas.draw(display, &export_view, &opts);
+        let pixels = if opts.transparent {
+            canvas.to_rgba_bytes(supersample)
+        } else {
+            canvas.to_rgb_bytes(supersample)
+        };
+        (pixels, draw_stats)
     };
-    if opts.transparent {
-        png::encode_png_rgba(w as u32, h as u32, &pixels)
+    let encoded = if opts.transparent {
+        png::encode_png_rgba(w as u32, h as u32, &pixels)?
     } else {
-        png::encode_png_rgb(w as u32, h as u32, &pixels)
-    }
+        png::encode_png_rgb(w as u32, h as u32, &pixels)?
+    };
+    Ok((encoded, draw_stats))
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -690,7 +830,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         return Ok(());
     }
 
-    let protected_inputs: Vec<PathBuf> = [&opts.input_path, &opts.cell_path, &opts.cube_path, &opts.color_cube_path]
+    let mut protected_inputs: Vec<PathBuf> = [&opts.input_path, &opts.cell_path, &opts.cube_path, &opts.color_cube_path]
         .into_iter().flatten().cloned().collect();
     if let Some(path) = &opts.render_png {
         png::validate_export_target(path, opts.overwrite, &protected_inputs)?;
@@ -706,11 +846,19 @@ fn main() -> Result<(), Box<dyn Error>> {
     if let Some(cell_path) = &opts.cell_path {
         scene.attach_reference_cell(cell_path)?;
     }
+    let mut frame_idx = opts.frame_one_based.unwrap_or(1) - 1;
+    if frame_idx >= scene.frames.len() {
+        return Err(format!("--frame {} is out of range ({} frames)", frame_idx + 1, scene.frames.len()).into());
+    }
     if let Some(cube_path) = &opts.cube_path {
-        scene.attach_cube(cube_path, opts.cube_length_unit)?;
+        scene.attach_cube_for_frame(cube_path, opts.cube_length_unit, frame_idx)?;
     }
     if let Some(color_cube_path) = &opts.color_cube_path {
-        scene.attach_color_cube(color_cube_path)?;
+        scene.attach_color_cube_for_frame(color_cube_path, frame_idx)?;
+    }
+    protected_inputs.extend(scene.source_paths.iter().cloned());
+    if let Some(path) = &opts.render_png {
+        png::validate_export_target(path, opts.overwrite, &protected_inputs)?;
     }
     if let Some(spec) = &opts.fixed_spec {
         scene.apply_fixed_spec(spec)?;
@@ -738,10 +886,6 @@ fn main() -> Result<(), Box<dyn Error>> {
         s
     });
 
-    let mut frame_idx = opts.frame_one_based.unwrap_or(1) - 1;
-    if frame_idx >= scene.frames.len() {
-        return Err(format!("--frame {} is out of range ({} frames)", frame_idx + 1, scene.frames.len()).into());
-    }
     let mut mode_idx = opts.mode_one_based.unwrap_or(1) - 1;
     if let Some(mode) = opts.mode_one_based {
         if scene.modes.is_empty() {
@@ -779,10 +923,14 @@ fn main() -> Result<(), Box<dyn Error>> {
         scene.color_cube.is_some(),
         has_spins,
     );
-    let mut display = scene.frames[frame_idx].build_display(
+    let mut cube_aligned = true;
+    let mut cube_mismatch_notice: Option<String> = None;
+    let mut display = scene.build_display_with_bonds(
+        frame_idx,
         toolbar.active_boundary(),
-        &opts.bond_cfg,
+        active_bond_cfg(&opts, display_mode),
         show_fixed,
+        cube_iso_visible(iso_settings, cube_aligned),
     );
     let mut iso_mesh: IsoMesh = match (&scene.cube, iso_settings) {
         (Some(cube), Some(settings)) => {
@@ -793,8 +941,19 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut selected: Vec<usize> = Vec::new();
 
     if let Some(path) = &opts.render_png {
+        let visible_iso = visible_iso_mesh(iso_settings, &iso_mesh, cube_aligned);
+        if visible_iso.is_some_and(|mesh| mesh.truncated) {
+            return Err(format!(
+                "Refusing headless PNG export: isosurface was truncated at the {MAX_ISO_TRIANGLES}-triangle limit (raise --iso, narrow --boundary, or pass --no-iso)"
+            ).into());
+        }
+        if display.truncated {
+            return Err(format!(
+                "Refusing headless PNG export: displayed atoms were truncated at the {MAX_DISPLAY_ATOMS}-atom limit (narrow --boundary or pass --hide-fixed)"
+            ).into());
+        }
         let size = (opts.width.unwrap_or(DEFAULT_WIDTH), opts.height.unwrap_or(DEFAULT_HEIGHT));
-        let mut view = View::fit_frame(&display, size.0, size.1, show_cell);
+        let mut view = View::fit_frame_with_iso(&display, visible_iso, size.0, size.1, show_cell);
         apply_cli_camera(&mut view, &opts);
         let ropts = RenderOptions {
             transparent: opts.transparent,
@@ -812,15 +971,18 @@ fn main() -> Result<(), Box<dyn Error>> {
             phase_offset: phase.sin(),
             amplitude,
             show_arrows,
-            iso_mesh: iso_settings.filter(|s| s.visible).map(|_| &iso_mesh),
+            iso_mesh: visible_iso,
             iso_style: iso_settings.map_or(IsoStyle::Smooth, |s| s.style),
             iso_opacity: iso_settings.map_or(DEFAULT_ISO_OPACITY, |s| s.opacity),
             iso_flip_sign: iso_settings.is_some_and(|s| s.flip_color_sign),
             iso_colormap: iso_settings.map_or(ColorMap::Rainbow, |s| s.colormap),
             selected: &selected,
         };
-        let bytes = render_offscreen_png(&display, &view, size, size, opts.supersample, ropts)?;
+        let (bytes, draw_stats) = render_offscreen_png(&display, &view, size, size, opts.supersample, ropts)?;
         png::write_png_safely(path, &bytes, opts.overwrite, &protected_inputs)?;
+        if draw_stats.bonds_truncated {
+            eprintln!("Warning: bond display was capped; bond display may be incomplete");
+        }
         println!("Wrote {} ({}x{}, {}, ss={})", path.display(), size.0, size.1,
             if opts.transparent { "RGBA" } else { "RGB" }, opts.supersample);
         return Ok(());
@@ -843,8 +1005,9 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     let (init_w, init_h) = window.get_size();
     let mut canvas = Canvas::with_size(init_w.max(1), init_h.max(1));
-    let mut view = View::fit_frame(
+    let mut view = View::fit_frame_with_iso(
         &display,
+        visible_iso_mesh(iso_settings, &iso_mesh, cube_aligned),
         canvas.width(),
         viewport_height(canvas.height()),
         show_cell,
@@ -896,12 +1059,45 @@ fn main() -> Result<(), Box<dyn Error>> {
                 && now.saturating_duration_since(last_frame_step) >= TRAJECTORY_FRAME_INTERVAL
             {
                 frame_idx = (frame_idx + 1) % scene.frames.len();
-                display = scene.frames[frame_idx].build_display(
-                    toolbar.active_boundary(),
-                    &opts.bond_cfg,
-                    show_fixed,
+                let prev_bounds = display.bounds_with_iso(
+                    show_cell,
+                    visible_iso_mesh(iso_settings, &iso_mesh, cube_aligned),
                 );
+                let (next_display, next_iso, aligned, notice) = rebuild_for_frame(
+                    &mut scene,
+                    frame_idx,
+                    toolbar.active_boundary(),
+                    active_bond_cfg(&opts, display_mode),
+                    show_fixed,
+                    iso_settings,
+                    cube_aligned,
+                );
+                if let Some(mesh) = next_iso {
+                    iso_mesh = mesh;
+                }
+                cube_aligned = aligned;
+                cube_mismatch_notice = notice;
+                let next_iso_vis = visible_iso_mesh(iso_settings, &iso_mesh, cube_aligned);
+                let next_bounds = next_display.bounds_with_iso(show_cell, next_iso_vis);
+                let refit = frame_switch_needs_refit(
+                    &display,
+                    &next_display,
+                    prev_bounds,
+                    next_bounds,
+                    &view,
+                    (canvas.width(), viewport_height(canvas.height())),
+                );
+                display = next_display;
                 selected.clear();
+                if refit {
+                    view.refit_preserving_orientation_with_iso(
+                        &display,
+                        next_iso_vis,
+                        canvas.width(),
+                        viewport_height(canvas.height()),
+                        show_cell,
+                    );
+                }
                 last_frame_step = now;
                 redraw = true;
                 title_dirty = true;
@@ -935,26 +1131,55 @@ fn main() -> Result<(), Box<dyn Error>> {
                 pending_action = Some(ToolbarAction::TogglePlay);
             }
             if scene.frames.len() > 1 {
-                if window.is_key_pressed(Key::Right, KeyRepeat::Yes) {
-                    playing = false;
-                    frame_idx = (frame_idx + 1) % scene.frames.len();
-                    display = scene.frames[frame_idx].build_display(
-                        toolbar.active_boundary(),
-                        &opts.bond_cfg,
-                        show_fixed,
-                    );
-                    selected.clear();
-                    redraw = true;
-                    title_dirty = true;
+                let step = if window.is_key_pressed(Key::Right, KeyRepeat::Yes) {
+                    Some(1)
                 } else if window.is_key_pressed(Key::Left, KeyRepeat::Yes) {
+                    Some(scene.frames.len() - 1)
+                } else {
+                    None
+                };
+                if let Some(step) = step {
                     playing = false;
-                    frame_idx = (frame_idx + scene.frames.len() - 1) % scene.frames.len();
-                    display = scene.frames[frame_idx].build_display(
-                        toolbar.active_boundary(),
-                        &opts.bond_cfg,
-                        show_fixed,
+                    frame_idx = (frame_idx + step) % scene.frames.len();
+                    let prev_bounds = display.bounds_with_iso(
+                        show_cell,
+                        visible_iso_mesh(iso_settings, &iso_mesh, cube_aligned),
                     );
+                    let (next_display, next_iso, aligned, notice) = rebuild_for_frame(
+                        &mut scene,
+                        frame_idx,
+                        toolbar.active_boundary(),
+                        active_bond_cfg(&opts, display_mode),
+                        show_fixed,
+                        iso_settings,
+                        cube_aligned,
+                    );
+                    if let Some(mesh) = next_iso {
+                        iso_mesh = mesh;
+                    }
+                    cube_aligned = aligned;
+                    cube_mismatch_notice = notice;
+                    let next_iso_vis = visible_iso_mesh(iso_settings, &iso_mesh, cube_aligned);
+                    let next_bounds = next_display.bounds_with_iso(show_cell, next_iso_vis);
+                    let refit = frame_switch_needs_refit(
+                        &display,
+                        &next_display,
+                        prev_bounds,
+                        next_bounds,
+                        &view,
+                        (canvas.width(), viewport_height(canvas.height())),
+                    );
+                    display = next_display;
                     selected.clear();
+                    if refit {
+                        view.refit_preserving_orientation_with_iso(
+                            &display,
+                            next_iso_vis,
+                            canvas.width(),
+                            viewport_height(canvas.height()),
+                            show_cell,
+                        );
+                    }
                     redraw = true;
                     title_dirty = true;
                 }
@@ -972,9 +1197,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 pending_action = Some(ToolbarAction::ToggleShowFixed);
             }
             if window.is_key_pressed(Key::B, KeyRepeat::No) {
-                display_mode = display_mode.next();
-                redraw = true;
-                title_dirty = true;
+                pending_action = Some(ToolbarAction::CycleDisplayMode);
             }
             if window.is_key_pressed(Key::T, KeyRepeat::No) {
                 theme = theme.toggle();
@@ -1016,8 +1239,9 @@ fn main() -> Result<(), Box<dyn Error>> {
                 redraw |= clear_measurement(&mut selected);
             }
             if window.is_key_pressed(Key::R, KeyRepeat::No) {
-                view = View::fit_frame(
+                view = View::fit_frame_with_iso(
                     &display,
+                    visible_iso_mesh(iso_settings, &iso_mesh, cube_aligned),
                     canvas.width(),
                     viewport_height(canvas.height()),
                     show_cell,
@@ -1206,6 +1430,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         was_pan_down = pan_down;
 
         if let Some(act) = pending_action {
+            let was_visible = cube_iso_visible(iso_settings, cube_aligned);
             match act {
                 ToolbarAction::ExportPng { transparent } => {
                     export_requested = Some(transparent);
@@ -1218,14 +1443,23 @@ fn main() -> Result<(), Box<dyn Error>> {
                     redraw |= view.step_rotate(axis, degrees);
                 }
                 ToolbarAction::SetBoundary(bnd) => {
-                    display = scene.frames[frame_idx].build_display(bnd, &opts.bond_cfg, show_fixed);
+                    display = scene.build_display_with_bonds(
+                        frame_idx,
+                        bnd,
+                        active_bond_cfg(&opts, display_mode),
+                        show_fixed,
+                        cube_iso_visible(iso_settings, cube_aligned),
+                    );
                     selected.clear();
-                    if let (Some(cube), Some(settings)) = (&scene.cube, iso_settings) {
+                    if cube_aligned
+                        && let (Some(cube), Some(settings)) = (&scene.cube, iso_settings)
+                    {
                         iso_mesh =
                             cube.extract_isosurface(settings, bnd, scene.color_cube.as_ref());
                     }
-                    view.refit_preserving_orientation(
+                    view.refit_preserving_orientation_with_iso(
                         &display,
+                        visible_iso_mesh(iso_settings, &iso_mesh, cube_aligned),
                         canvas.width(),
                         viewport_height(canvas.height()),
                         show_cell,
@@ -1235,8 +1469,9 @@ fn main() -> Result<(), Box<dyn Error>> {
                 }
                 ToolbarAction::ToggleCell => {
                     show_cell = !show_cell;
-                    view.refit_preserving_orientation(
+                    view.refit_preserving_orientation_with_iso(
                         &display,
+                        visible_iso_mesh(iso_settings, &iso_mesh, cube_aligned),
                         canvas.width(),
                         viewport_height(canvas.height()),
                         show_cell,
@@ -1245,14 +1480,17 @@ fn main() -> Result<(), Box<dyn Error>> {
                 }
                 ToolbarAction::ToggleShowFixed => {
                     show_fixed = !show_fixed;
-                    display = scene.frames[frame_idx].build_display(
+                    display = scene.build_display_with_bonds(
+                        frame_idx,
                         toolbar.active_boundary(),
-                        &opts.bond_cfg,
+                        active_bond_cfg(&opts, display_mode),
                         show_fixed,
+                        cube_iso_visible(iso_settings, cube_aligned),
                     );
                     selected.clear();
-                    view.refit_preserving_orientation(
+                    view.refit_preserving_orientation_with_iso(
                         &display,
+                        visible_iso_mesh(iso_settings, &iso_mesh, cube_aligned),
                         canvas.width(),
                         viewport_height(canvas.height()),
                         show_cell,
@@ -1265,7 +1503,18 @@ fn main() -> Result<(), Box<dyn Error>> {
                     redraw = true;
                 }
                 ToolbarAction::CycleDisplayMode => {
+                    let had_bonds = display_mode == DisplayMode::BallAndStick;
                     display_mode = display_mode.next();
+                    let wants_bonds = display_mode == DisplayMode::BallAndStick;
+                    if had_bonds != wants_bonds {
+                        display = scene.build_display_with_bonds(
+                            frame_idx,
+                            toolbar.active_boundary(),
+                            active_bond_cfg(&opts, display_mode),
+                            show_fixed,
+                            cube_iso_visible(iso_settings, cube_aligned),
+                        );
+                    }
                     redraw = true;
                     title_dirty = true;
                 }
@@ -1275,8 +1524,9 @@ fn main() -> Result<(), Box<dyn Error>> {
                     title_dirty = true;
                 }
                 ToolbarAction::ResetView => {
-                    view = View::fit_frame(
+                    view = View::fit_frame_with_iso(
                         &display,
+                        visible_iso_mesh(iso_settings, &iso_mesh, cube_aligned),
                         canvas.width(),
                         viewport_height(canvas.height()),
                         show_cell,
@@ -1335,11 +1585,15 @@ fn main() -> Result<(), Box<dyn Error>> {
                 ToolbarAction::ToggleIso => {
                     if let (Some(cube), Some(settings)) = (&scene.cube, &mut iso_settings) {
                         settings.visible = !settings.visible;
-                        iso_mesh = cube.extract_isosurface(
-                            *settings,
-                            toolbar.active_boundary(),
-                            scene.color_cube.as_ref(),
-                        );
+                        if cube_aligned {
+                            iso_mesh = cube.extract_isosurface(
+                                *settings,
+                                toolbar.active_boundary(),
+                                scene.color_cube.as_ref(),
+                            );
+                        } else if let Some(notice) = &cube_mismatch_notice {
+                            export_notice = Some((notice.clone(), now + Duration::from_secs(5)));
+                        }
                         redraw = true;
                     }
                 }
@@ -1354,6 +1608,18 @@ fn main() -> Result<(), Box<dyn Error>> {
                         settings.opacity = (settings.opacity + delta).clamp(0.20, 0.95);
                         settings.style = IsoStyle::Smooth;
                         settings.visible = true;
+                        if !was_visible
+                            && cube_iso_visible(Some(*settings), cube_aligned)
+                            && let Some(cube) = &scene.cube
+                        {
+                            iso_mesh = cube.extract_isosurface(
+                                *settings,
+                                toolbar.active_boundary(),
+                                scene.color_cube.as_ref(),
+                            );
+                        } else if !cube_aligned && let Some(notice) = &cube_mismatch_notice {
+                            export_notice = Some((notice.clone(), now + Duration::from_secs(5)));
+                        }
                         redraw = true;
                     }
                 }
@@ -1361,11 +1627,15 @@ fn main() -> Result<(), Box<dyn Error>> {
                     if let (Some(cube), Some(settings)) = (&scene.cube, &mut iso_settings) {
                         settings.flip_color_sign = !settings.flip_color_sign;
                         settings.visible = true;
-                        iso_mesh = cube.extract_isosurface(
-                            *settings,
-                            toolbar.active_boundary(),
-                            scene.color_cube.as_ref(),
-                        );
+                        if cube_aligned {
+                            iso_mesh = cube.extract_isosurface(
+                                *settings,
+                                toolbar.active_boundary(),
+                                scene.color_cube.as_ref(),
+                            );
+                        } else if let Some(notice) = &cube_mismatch_notice {
+                            export_notice = Some((notice.clone(), now + Duration::from_secs(5)));
+                        }
                         redraw = true;
                     }
                 }
@@ -1383,11 +1653,15 @@ fn main() -> Result<(), Box<dyn Error>> {
                     if let (Some(cube), Some(settings)) = (&scene.cube, &mut iso_settings) {
                         settings.sign = sign;
                         settings.visible = true;
-                        iso_mesh = cube.extract_isosurface(
-                            *settings,
-                            toolbar.active_boundary(),
-                            scene.color_cube.as_ref(),
-                        );
+                        if cube_aligned {
+                            iso_mesh = cube.extract_isosurface(
+                                *settings,
+                                toolbar.active_boundary(),
+                                scene.color_cube.as_ref(),
+                            );
+                        } else if let Some(notice) = &cube_mismatch_notice {
+                            export_notice = Some((notice.clone(), now + Duration::from_secs(5)));
+                        }
                         redraw = true;
                     }
                 }
@@ -1399,11 +1673,15 @@ fn main() -> Result<(), Box<dyn Error>> {
                         settings.value = val;
                         settings.visible = true;
                         toolbar.sync_iso_value(val);
-                        iso_mesh = cube.extract_isosurface(
-                            *settings,
-                            toolbar.active_boundary(),
-                            scene.color_cube.as_ref(),
-                        );
+                        if cube_aligned {
+                            iso_mesh = cube.extract_isosurface(
+                                *settings,
+                                toolbar.active_boundary(),
+                                scene.color_cube.as_ref(),
+                            );
+                        } else if let Some(notice) = &cube_mismatch_notice {
+                            export_notice = Some((notice.clone(), now + Duration::from_secs(5)));
+                        }
                         redraw = true;
                     }
                 }
@@ -1416,13 +1694,39 @@ fn main() -> Result<(), Box<dyn Error>> {
                         settings.value = next;
                         settings.visible = true;
                         toolbar.sync_iso_value(next);
-                        iso_mesh = cube.extract_isosurface(
-                            *settings,
-                            toolbar.active_boundary(),
-                            scene.color_cube.as_ref(),
-                        );
+                        if cube_aligned {
+                            iso_mesh = cube.extract_isosurface(
+                                *settings,
+                                toolbar.active_boundary(),
+                                scene.color_cube.as_ref(),
+                            );
+                        } else if let Some(notice) = &cube_mismatch_notice {
+                            export_notice = Some((notice.clone(), now + Duration::from_secs(5)));
+                        }
                         redraw = true;
                     }
+                }
+            }
+            // With no explicit boundary, changing visibility can switch the atom and bond images.
+            let now_visible = cube_iso_visible(iso_settings, cube_aligned);
+            if was_visible != now_visible
+                && toolbar.active_boundary().is_none()
+                && scene.cube.as_ref().is_some_and(|c| c.periodic)
+            {
+                let next_display = scene.build_display_with_bonds(
+                    frame_idx, None, active_bond_cfg(&opts, display_mode), show_fixed, now_visible,
+                );
+                let images_changed = display_images_changed(&display, &next_display);
+                display = next_display;
+                if images_changed {
+                    selected.clear();
+                    view.refit_preserving_orientation_with_iso(
+                        &display,
+                        visible_iso_mesh(iso_settings, &iso_mesh, cube_aligned),
+                        canvas.width(),
+                        viewport_height(canvas.height()),
+                        show_cell,
+                    );
                 }
             }
         }
@@ -1473,7 +1777,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 phase_offset: if active_mode.is_some() { phase.sin() } else { 0.0 },
                 amplitude,
                 show_arrows,
-                iso_mesh: iso_settings.filter(|s| s.visible).map(|_| &iso_mesh),
+                iso_mesh: visible_iso_mesh(iso_settings, &iso_mesh, cube_aligned),
                 iso_style: iso_settings.map_or(IsoStyle::Smooth, |s| s.style),
                 iso_opacity: iso_settings.map_or(DEFAULT_ISO_OPACITY, |s| s.opacity),
                 iso_flip_sign: iso_settings.is_some_and(|s| s.flip_color_sign),
@@ -1481,21 +1785,32 @@ fn main() -> Result<(), Box<dyn Error>> {
                 selected: &selected,
             };
             if let Some(transparent) = export_requested {
-                let result = (|| -> Result<PathBuf, String> {
+                let result = (|| -> Result<(PathBuf, DrawStats), String> {
                     let cwd = std::env::current_dir().map_err(|e| format!("Cannot get current directory: {e}"))?;
                     let path = png::next_non_clobbering_export_path(opts.input_path.as_deref(), &cwd)?;
                     png::validate_export_target(&path, false, &protected_inputs)?;
                     let viewport = (canvas.width(), viewport_height(canvas.height()));
                     let size = (opts.width.unwrap_or(viewport.0), opts.height.unwrap_or(viewport.1));
-                    let bytes = render_offscreen_png(&display, &view, viewport, size, opts.supersample,
+                    let (bytes, draw_stats) = render_offscreen_png(&display, &view, viewport, size, opts.supersample,
                         RenderOptions { transparent, ..ropts })?;
                     png::write_png_safely(&path, &bytes, false, &protected_inputs)?;
-                    Ok(path)
+                    Ok((path, draw_stats))
                 })();
                 let notice = match result {
-                    Ok(path) => {
-                        println!("Wrote {}", path.display());
-                        format!("Wrote {}", path.file_name().unwrap_or(path.as_os_str()).to_string_lossy())
+                    Ok((path, draw_stats)) => {
+                        let iso_capped = ropts.iso_mesh.is_some_and(|mesh| mesh.truncated);
+                        let iso_omitted_notice = (!cube_aligned && iso_settings.is_some_and(|s| s.visible))
+                            .then_some(cube_mismatch_notice.as_deref().unwrap_or(
+                                "attached CUBE does not align with current frame",
+                            ));
+                        let (stdout_line, warnings, status_notice) = format_interactive_export_messages(
+                            &path, iso_capped, display.truncated, draw_stats.bonds_truncated, iso_omitted_notice,
+                        );
+                        println!("{stdout_line}");
+                        for warning in warnings {
+                            eprintln!("{warning}");
+                        }
+                        status_notice
                     }
                     Err(error) => {
                         eprintln!("PNG export failed: {error}");
@@ -1504,22 +1819,27 @@ fn main() -> Result<(), Box<dyn Error>> {
                 };
                 export_notice = Some((notice, Instant::now() + Duration::from_secs(5)));
             }
-            canvas.draw(&display, &view, &ropts);
+            let draw_stats = canvas.draw(&display, &view, &ropts);
             let has_fixed_atoms = scene.frames[frame_idx].atoms.iter().any(|a| a.fixed);
             let (primary, secondary, highlight) = format_status_bar(
                 &display,
                 &selected,
                 active_mode,
                 amplitude,
-                iso_settings,
-                iso_mesh.truncated,
+                iso_settings.filter(|_| cube_aligned),
+                cube_aligned && iso_mesh.truncated,
+                draw_stats.bonds_truncated,
                 has_fixed_atoms,
                 show_fixed,
                 dim_fixed,
             );
-            let (primary, secondary, highlight) = match &export_notice {
-                Some((notice, _)) => (notice.as_str(), "", true),
-                None => (primary.as_str(), secondary.as_str(), highlight),
+            let (primary, secondary, highlight) = match (&export_notice, &cube_mismatch_notice) {
+                (Some((notice, _)), _) => (notice.as_str(), "", true),
+                (None, Some(notice)) if selected.is_empty() => {
+                    (notice.as_str(), secondary.as_str(), true)
+                }
+                (None, Some(notice)) => (primary.as_str(), notice.as_str(), highlight),
+                (None, None) => (primary.as_str(), secondary.as_str(), highlight),
             };
             canvas.draw_status_bar(
                 primary,
@@ -1578,6 +1898,587 @@ mod tests {
     use crate::render::clip_line_to_viewport;
     use crate::scene::parse_index_spec;
     use std::collections::HashSet;
+
+    #[test]
+    fn interactive_export_reports_truncation_and_omission_independently() {
+        let path = Path::new("exports/figure.png");
+        let reason = "CUBE hidden on frame 2/3: atoms do not align with attached grid";
+        for iso_capped in [false, true] {
+            for atoms_truncated in [false, true] {
+                for bonds_truncated in [false, true] {
+                    for omitted in [None, Some(reason)] {
+                        let (stdout, warnings, status) = format_interactive_export_messages(
+                            path, iso_capped, atoms_truncated, bonds_truncated, omitted,
+                        );
+                        let truncated = iso_capped || atoms_truncated || bonds_truncated;
+                        let suffix = match (truncated, omitted.is_some()) {
+                            (false, false) => "",
+                            (true, false) => " (truncated)",
+                            (false, true) => " (isosurface omitted: frame mismatch)",
+                            (true, true) => " (truncated, isosurface omitted: frame mismatch)",
+                        };
+                        assert_eq!(stdout, format!("Wrote exports/figure.png{suffix}"));
+                        assert_eq!(status, format!("Wrote figure.png{suffix}"));
+                        let expected: Vec<_> = [
+                            iso_capped.then(|| format!("Warning: PNG export includes an isosurface truncated at the {MAX_ISO_TRIANGLES}-triangle limit")),
+                            atoms_truncated.then(|| format!("Warning: PNG export includes an atom display truncated at the {MAX_DISPLAY_ATOMS}-atom limit")),
+                            bonds_truncated.then(|| "Warning: PNG export has a capped bond display; bond display may be incomplete".to_string()),
+                            omitted.map(|reason| format!("Warning: PNG export omitted isosurface ({reason})")),
+                        ].into_iter().flatten().collect();
+                        assert_eq!(warnings, expected);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rendered_periodic_bond_truncation_tracks_vibration_phase_and_display_mode() {
+        let json = r#"{
+            "schema": "cp2kkit-viewer-scene-v1",
+            "title": "sheared vib",
+            "atoms": [
+                {"symbol": "H", "position": [0.25, 1.0, 1.0]},
+                {"symbol": "H", "position": [-0.45, 1.0, 1.0]}
+            ],
+            "cell": [[2.5, 0.0, 0.0], [2500.0, 2.5, 0.0], [0.0, 0.0, 6.0]],
+            "pbc": [true, true, true],
+            "modes": [{
+                "mode_id": 1,
+                "frequency_cm_1": 500.0,
+                "displacements": [[0.0, 0.0, 0.0], [0.0, 1.0, 0.0]]
+            }]
+        }"#;
+        let mut scene = Scene::from_json_str("sheared.json", json).unwrap();
+        let cube = b"Sheared vib\nAngstrom units\n2 0 0 0\n\
+            -2 1.25 0 0\n-2 1250 1.25 0\n-2 0 0 3\n1 1 0.25 1 1\n1 1 2.05 1 1\n0 0 0 0 0 0 0 0\n";
+        scene.cube = crate::cube::parse_cube_bytes("sheared.cube", cube, None).unwrap().cube;
+        scene.sync_cube_for_frame(0).unwrap();
+
+        let opts = parse_args(std::iter::empty::<OsString>()).unwrap();
+        let disp = scene.build_display_with_bonds(
+            0, None, active_bond_cfg(&opts, DisplayMode::BallAndStick), true, true,
+        );
+        assert!(disp.periodic_cube_wrapped && !disp.bonds_truncated);
+        assert_eq!(disp.bonds.len(), 1);
+
+        let mut canvas = Canvas::with_size(256, 192);
+        let view = View::fit_frame(&disp, canvas.width(), viewport_height(canvas.height()), false);
+        let draw = |c: &mut Canvas, mode, phase_offset, frame: &DisplayFrame| {
+            c.draw(
+                frame,
+                &view,
+                &RenderOptions {
+                    transparent: true,
+                    render_scale: 1.0,
+                    show_axes: false,
+                    show_colorbar: false,
+                    mode,
+                    theme: Theme::Light,
+                    top_inset: 0,
+                    bottom_inset: 0,
+                    show_cell: false,
+                    dim_fixed: true,
+                    show_spins: false,
+                    active_mode: scene.modes.first(),
+                    phase_offset,
+                    amplitude: 1.0,
+                    show_arrows: false,
+                    iso_mesh: None,
+                    iso_style: IsoStyle::Smooth,
+                    iso_opacity: DEFAULT_ISO_OPACITY,
+                    iso_flip_sign: false,
+                    iso_colormap: ColorMap::Rainbow,
+                    selected: &[],
+                },
+            )
+        };
+
+        let s_phase0 = draw(&mut canvas, DisplayMode::BallAndStick, 0.0, &disp);
+        assert!(!s_phase0.bonds_truncated);
+        let (_, sec0, _) = format_status_bar(
+            &disp, &[], scene.modes.first(), 1.0, None, false, s_phase0.bonds_truncated, false, true, true,
+        );
+        assert!(!sec0.contains("Bonds capped"), "{sec0}");
+
+        let s_phase90 = draw(&mut canvas, DisplayMode::BallAndStick, 1.0, &disp);
+        assert!(s_phase90.bonds_truncated);
+        let (_, sec90, _) = format_status_bar(
+            &disp, &[], scene.modes.first(), 1.0, None, false, s_phase90.bonds_truncated, false, true, true,
+        );
+        assert!(sec90.contains("Bonds capped"), "{sec90}");
+
+        for mode in [DisplayMode::AtomsOnly, DisplayMode::SpaceFilling] {
+            let stats = draw(&mut canvas, mode, 1.0, &disp);
+            assert!(!stats.bonds_truncated);
+        }
+
+        let mut search_capped = disp.clone();
+        search_capped.bonds_truncated = true;
+        assert!(draw(&mut canvas, DisplayMode::BallAndStick, 0.0, &search_capped).bonds_truncated);
+        assert!(!draw(&mut canvas, DisplayMode::AtomsOnly, 0.0, &search_capped).bonds_truncated);
+    }
+
+    #[test]
+    fn rebuild_perceives_bonds_only_in_ball_and_stick_mode() {
+        let opts = parse_args(["--bond-pair", "H-H=0.4:2"].into_iter().map(OsString::from)).unwrap();
+        let mut scene = Scene::from_xyz_str("pair.xyz", "2\nHydrogen pair\nH 0 0 0\nH 1.5 0 0\n").unwrap();
+        let cfg = &opts.bond_cfg;
+        for (mode, expected_cfg, expected_bonds) in [
+            (DisplayMode::BallAndStick, Some(cfg), 1),
+            (DisplayMode::AtomsOnly, None, 0),
+            (DisplayMode::SpaceFilling, None, 0),
+        ] {
+            let active_cfg = active_bond_cfg(&opts, mode);
+            assert_eq!(active_cfg, expected_cfg);
+            let (display, _, _, _) = rebuild_for_frame(&mut scene, 0, None, active_cfg, true, None, true);
+            assert_eq!(display.atoms.len(), 2);
+            assert_eq!(display.bonds.len(), expected_bonds);
+            assert!(!display.bonds_truncated);
+        }
+    }
+
+    #[test]
+    fn rebuild_wraps_periodic_atoms_only_for_visible_aligned_iso() {
+        let header = "1\nLattice=\"2 0 0 0 2 0 0 0 2\" pbc=\"T T T\"\n";
+        let xyz = format!("{header}H 10.25 0.5 0.75\n{header}H 11.0 0.5 0.75\n");
+        let mut scene = Scene::from_xyz_str("trajectory.extxyz", &xyz).unwrap();
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/cp2kkit-diff-angstrom.cube");
+        scene.attach_cube_for_frame(&path, None, 0).unwrap();
+        let mut settings = scene.cube.as_ref().unwrap().default_iso_settings();
+        let cfg = BondConfig::default();
+
+        settings.visible = false;
+        assert!(!cube_iso_visible(None, true));
+        assert!(!cube_iso_visible(Some(settings), true));
+        let (raw, mesh, aligned, notice) = rebuild_for_frame(&mut scene, 0, None, Some(&cfg), true, Some(settings), false);
+        assert!(aligned && notice.is_none() && mesh.is_none());
+        assert_eq!(raw.atoms[0].position, [10.25, 0.5, 0.75]);
+
+        settings.visible = true;
+        assert!(cube_iso_visible(Some(settings), true));
+        assert!(!cube_iso_visible(Some(settings), false));
+        let (wrapped, mesh, aligned, notice) = rebuild_for_frame(&mut scene, 0, None, Some(&cfg), true, Some(settings), false);
+        assert!(aligned && notice.is_none() && mesh.is_some());
+        assert_eq!(wrapped.atoms[0].position, [0.25, 0.5, 0.75]);
+
+        let (mismatch, mesh, aligned, notice) = rebuild_for_frame(&mut scene, 1, None, Some(&cfg), true, Some(settings), true);
+        assert!(!aligned && mesh.is_none());
+        assert!(notice.unwrap().contains("frame 2/2"));
+        assert_eq!(mismatch.atoms[0].position, [11.0, 0.5, 0.75]);
+    }
+
+    #[test]
+    fn trajectory_refits_only_when_periodic_cube_wrapping_moves_atoms() {
+        let opts = parse_args(["--no-cell", "--no-iso"].into_iter().map(OsString::from)).unwrap();
+        let header = "1\nLattice=\"2 0 0 0 2 0 0 0 2\" pbc=\"T T T\"\n";
+        let xyz = format!("{header}H 100.25 0.5 0.75\n{header}H 100.50 0.5 0.75\n");
+        let mut scene = Scene::from_xyz_str("trajectory.extxyz", &xyz).unwrap();
+        let rebuild = |scene: &mut Scene, idx, settings, was_aligned| {
+            rebuild_for_frame(scene, idx, None, active_bond_cfg(&opts, opts.mode), opts.show_fixed, settings, was_aligned)
+        };
+        let (first, _, aligned, _) = rebuild(&mut scene, 0, None, false);
+        let (second, _, _, _) = rebuild(&mut scene, 1, None, aligned);
+        let mut canvas = Canvas::with_size(256, 192);
+        let (width, height) = (canvas.width(), viewport_height(canvas.height()));
+        let default_view = View::fit_frame(&first, width, height, false);
+        let needs_refit = |prev: &DisplayFrame,
+                           next: &DisplayFrame,
+                           prev_iso: Option<&IsoMesh>,
+                           next_iso: Option<&IsoMesh>,
+                           view: &View| {
+            frame_switch_needs_refit(
+                prev,
+                next,
+                prev.bounds_with_iso(false, prev_iso),
+                next.bounds_with_iso(false, next_iso),
+                view,
+                (width, height),
+            )
+        };
+        assert!(!needs_refit(&first, &second, None, None, &default_view));
+
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/cp2kkit-diff-angstrom.cube");
+        scene.attach_cube_for_frame(&path, None, 0).unwrap();
+        let mut settings = scene.cube.as_ref().unwrap().default_iso_settings();
+        settings.visible = opts.show_iso.unwrap();
+        let (first, _, aligned, _) = rebuild(&mut scene, 0, Some(settings), false);
+        let (second, _, _, _) = rebuild(&mut scene, 1, Some(settings), aligned);
+        assert!(!needs_refit(&first, &second, None, None, &default_view));
+
+        settings.visible = true;
+        let (mut display, mesh, mut aligned, _) = rebuild(&mut scene, 0, Some(settings), false);
+        let mut mesh = mesh.unwrap();
+        assert!(aligned && display.periodic_cube_wrapped);
+        assert_eq!(display.atoms[0].shift, [-50, 0, 0]);
+        let mut view = View::fit_frame_with_iso(&display, Some(&mesh), width, height, opts.show_cell);
+        view.rotate(35.0, -20.0);
+        let rot = view.rot;
+        for idx in [1, 0] {
+            let prev_iso = visible_iso_mesh(Some(settings), &mesh, aligned);
+            let prev_bounds = display.bounds_with_iso(opts.show_cell, prev_iso);
+            let (next, next_mesh, next_aligned, notice) = rebuild(&mut scene, idx, Some(settings), aligned);
+            assert_eq!(notice.is_some(), idx == 1);
+            if let Some(next_mesh) = next_mesh {
+                mesh = next_mesh;
+            }
+            aligned = next_aligned;
+            let iso = visible_iso_mesh(Some(settings), &mesh, aligned);
+            let next_bounds = next.bounds_with_iso(opts.show_cell, iso);
+            assert!(frame_switch_needs_refit(&display, &next, prev_bounds, next_bounds, &view, (width, height)));
+            display = next;
+            let ropts = RenderOptions {
+                transparent: true,
+                render_scale: 1.0,
+                show_axes: false,
+                show_colorbar: false,
+                mode: opts.mode,
+                theme: opts.theme,
+                top_inset: TOOLBAR_HEIGHT,
+                bottom_inset: STATUS_BAR_HEIGHT,
+                show_cell: opts.show_cell,
+                dim_fixed: true,
+                show_spins: false,
+                active_mode: None,
+                phase_offset: 0.0,
+                amplitude: 1.0,
+                show_arrows: false,
+                iso_mesh: iso,
+                iso_style: settings.style,
+                iso_opacity: settings.opacity,
+                iso_flip_sign: settings.flip_color_sign,
+                iso_colormap: settings.colormap,
+                selected: &[],
+            };
+            canvas.draw(&display, &view, &ropts);
+            assert!(!canvas.to_rgba_bytes(1).as_chunks::<4>().0.iter().any(|p| p[3] == 255));
+            view.refit_preserving_orientation_with_iso(&display, iso, width, height, opts.show_cell);
+            assert_eq!(view.rot, rot);
+            canvas.draw(&display, &view, &ropts);
+            assert!(canvas.to_rgba_bytes(1).as_chunks::<4>().0.iter().any(|p| p[3] == 255));
+        }
+
+        scene.frames[0].atoms[0].position[0] = 100.75;
+        let (first, _, aligned, _) = rebuild(&mut scene, 0, Some(settings), aligned);
+        let (second, _, second_aligned, _) = rebuild(&mut scene, 1, Some(settings), aligned);
+        assert!(!aligned && !second_aligned);
+        let first_view = View::fit_frame(&first, width, height, false);
+        assert!(!needs_refit(&first, &second, None, None, &first_view));
+
+        scene.frames[0].atoms[0].position[0] = 0.25;
+        scene.frames[1].atoms[0].position[0] = 0.50;
+        let (first, _, aligned, _) = rebuild(&mut scene, 0, Some(settings), false);
+        let (second, _, _, _) = rebuild(&mut scene, 1, Some(settings), aligned);
+        assert!(first.periodic_cube_wrapped && !second.periodic_cube_wrapped);
+        let in_cell_view = View::fit_frame_with_iso(&first, Some(&mesh), width, height, false);
+        assert!(!needs_refit(&first, &second, Some(&mesh), None, &in_cell_view));
+
+        // Aligned frames on opposite sides of x=0 both wrap into opposite sides of a 4 A cell.
+        let o_xyz = concat!(
+            "1\nLattice=\"4 0 0 0 4 0 0 0 4\" pbc=\"T T T\"\nO -0.004 2.0 2.0\n",
+            "1\nLattice=\"4 0 0 0 4 0 0 0 4\" pbc=\"T T T\"\nO 0.004 2.0 2.0\n",
+            "1\nLattice=\"4 0 0 0 4 0 0 0 4\" pbc=\"T T T\"\nO 0.002 2.0 2.0\n",
+        );
+        let mut o_scene = Scene::from_xyz_str("cross.extxyz", o_xyz).unwrap();
+        let o_cube = b"O origin\nAngstrom units\n1 0 0 0\n\
+            -2 2 0 0\n-2 0 2 0\n-2 0 0 2\n8 8 0 2 2\n0 0 0 0 0 0 0 0\n";
+        o_scene.cube = crate::cube::parse_cube_bytes("o.cube", o_cube, None).unwrap().cube;
+        o_scene.sync_cube_for_frame(0).unwrap();
+        let mut o_settings = o_scene.cube.as_ref().unwrap().default_iso_settings();
+        o_settings.value = 0.5;
+        let (mut o_disp, o_mesh, mut o_aligned, _) =
+            rebuild(&mut o_scene, 0, Some(o_settings), false);
+        let mut o_mesh = o_mesh.unwrap();
+        assert!(o_aligned && o_disp.periodic_cube_wrapped);
+        let mut o_view = View::fit_frame_with_iso(&o_disp, Some(&o_mesh), width, height, false);
+        o_view.rotate(35.0, -20.0);
+        let o_rot = o_view.rot;
+        for idx in [1, 0] {
+            let prev_bounds = o_disp.bounds_with_iso(false, Some(&o_mesh));
+            let (next, next_mesh, next_aligned, notice) =
+                rebuild(&mut o_scene, idx, Some(o_settings), o_aligned);
+            assert!(notice.is_none() && next_aligned && next.periodic_cube_wrapped);
+            if let Some(m) = next_mesh {
+                o_mesh = m;
+            }
+            o_aligned = next_aligned;
+            let next_bounds = next.bounds_with_iso(false, Some(&o_mesh));
+            assert!(frame_switch_needs_refit(&o_disp, &next, prev_bounds, next_bounds, &o_view, (width, height)));
+            o_disp = next;
+            let ropts = RenderOptions {
+                transparent: true,
+                render_scale: 1.0,
+                show_axes: false,
+                show_colorbar: false,
+                mode: opts.mode,
+                theme: opts.theme,
+                top_inset: TOOLBAR_HEIGHT,
+                bottom_inset: STATUS_BAR_HEIGHT,
+                show_cell: false,
+                dim_fixed: true,
+                show_spins: false,
+                active_mode: None,
+                phase_offset: 0.0,
+                amplitude: 1.0,
+                show_arrows: false,
+                iso_mesh: Some(&o_mesh),
+                iso_style: o_settings.style,
+                iso_opacity: o_settings.opacity,
+                iso_flip_sign: o_settings.flip_color_sign,
+                iso_colormap: o_settings.colormap,
+                selected: &[],
+            };
+            canvas.draw(&o_disp, &o_view, &ropts);
+            assert!(!canvas.to_rgba_bytes(1).as_chunks::<4>().0.iter().any(|p| p[3] == 255));
+            o_view.refit_preserving_orientation_with_iso(&o_disp, Some(&o_mesh), width, height, false);
+            assert_eq!(o_view.rot, o_rot);
+            canvas.draw(&o_disp, &o_view, &ropts);
+            assert!(canvas.to_rgba_bytes(1).as_chunks::<4>().0.iter().any(|p| p[3] == 255));
+        }
+        let (same_side_a, _, a_aligned, _) = rebuild(&mut o_scene, 1, Some(o_settings), o_aligned);
+        let (same_side_b, _, _, _) = rebuild(&mut o_scene, 2, Some(o_settings), a_aligned);
+        assert!(!needs_refit(&same_side_a, &same_side_b, Some(&o_mesh), Some(&o_mesh), &o_view));
+
+        // Pre-wrapped trajectory where both frames already lie inside [0, 4) (shift == [0; 3]).
+        let pre_xyz = concat!(
+            "1\nLattice=\"4 0 0 0 4 0 0 0 4\" pbc=\"T T T\"\nO 3.996 2.0 2.0\n",
+            "1\nLattice=\"4 0 0 0 4 0 0 0 4\" pbc=\"T T T\"\nO 0.004 2.0 2.0\n",
+        );
+        let mut pre_scene = Scene::from_xyz_str("prewrapped.extxyz", pre_xyz).unwrap();
+        pre_scene.cube = o_scene.cube.clone();
+        pre_scene.sync_cube_for_frame(0).unwrap();
+        let (mut pre_disp, pre_mesh, mut pre_aligned, _) =
+            rebuild(&mut pre_scene, 0, Some(o_settings), false);
+        let mut pre_mesh = pre_mesh.unwrap();
+        assert_eq!(pre_disp.atoms[0].shift, [0; 3]);
+        let mut pre_view = View::fit_frame_with_iso(&pre_disp, Some(&pre_mesh), width, height, false);
+        pre_view.rotate(35.0, -20.0);
+        let pre_rot = pre_view.rot;
+        for idx in [1, 0] {
+            let prev_bounds = pre_disp.bounds_with_iso(false, Some(&pre_mesh));
+            let (next, next_mesh, next_aligned, notice) =
+                rebuild(&mut pre_scene, idx, Some(o_settings), pre_aligned);
+            assert!(notice.is_none() && next_aligned && next.atoms[0].shift == [0; 3]);
+            if let Some(m) = next_mesh {
+                pre_mesh = m;
+            }
+            pre_aligned = next_aligned;
+            let next_bounds = next.bounds_with_iso(false, Some(&pre_mesh));
+            assert!(frame_switch_needs_refit(&pre_disp, &next, prev_bounds, next_bounds, &pre_view, (width, height)));
+            pre_disp = next;
+            let ropts = RenderOptions {
+                transparent: true,
+                render_scale: 1.0,
+                show_axes: false,
+                show_colorbar: false,
+                mode: opts.mode,
+                theme: opts.theme,
+                top_inset: TOOLBAR_HEIGHT,
+                bottom_inset: STATUS_BAR_HEIGHT,
+                show_cell: false,
+                dim_fixed: true,
+                show_spins: false,
+                active_mode: None,
+                phase_offset: 0.0,
+                amplitude: 1.0,
+                show_arrows: false,
+                iso_mesh: Some(&pre_mesh),
+                iso_style: o_settings.style,
+                iso_opacity: o_settings.opacity,
+                iso_flip_sign: o_settings.flip_color_sign,
+                iso_colormap: o_settings.colormap,
+                selected: &[],
+            };
+            canvas.draw(&pre_disp, &pre_view, &ropts);
+            assert!(!canvas.to_rgba_bytes(1).as_chunks::<4>().0.iter().any(|p| p[3] == 255));
+            pre_view.refit_preserving_orientation_with_iso(&pre_disp, Some(&pre_mesh), width, height, false);
+            assert_eq!(pre_view.rot, pre_rot);
+            canvas.draw(&pre_disp, &pre_view, &ropts);
+            assert!(canvas.to_rgba_bytes(1).as_chunks::<4>().0.iter().any(|p| p[3] == 255));
+        }
+
+        // Without CUBE, a single pre-wrapped atom crossing the boundary refits, whereas a
+        // multi-atom slab where bulk atoms keep the scene centered does not reset the camera.
+        pre_scene.cube = None;
+        let (no_cube_a, _, _, _) = rebuild(&mut pre_scene, 0, None, false);
+        let (no_cube_b, _, _, _) = rebuild(&mut pre_scene, 1, None, false);
+        let no_cube_view = View::fit_frame(&no_cube_a, width, height, false);
+        assert!(needs_refit(&no_cube_a, &no_cube_b, None, None, &no_cube_view));
+
+        let slab_xyz = concat!(
+            "4\nLattice=\"10 0 0 0 10 0 0 0 10\" pbc=\"T T T\"\n\
+             O 0.5 0.5 0.5\nO 9.5 9.5 9.5\nO 5.0 5.0 5.0\nH 0.1 5.0 5.0\n",
+            "4\nLattice=\"10 0 0 0 10 0 0 0 10\" pbc=\"T T T\"\n\
+             O 0.5 0.5 0.5\nO 9.5 9.5 9.5\nO 5.0 5.0 5.0\nH 9.9 5.0 5.0\n",
+        );
+        let mut slab = Scene::from_xyz_str("slab.extxyz", slab_xyz).unwrap();
+        let (slab_a, _, _, _) = rebuild(&mut slab, 0, None, false);
+        let (slab_b, _, _, _) = rebuild(&mut slab, 1, None, false);
+        let slab_view = View::fit_frame(&slab_a, width, height, false);
+        assert!(has_periodic_wrap_jump(&slab_a, &slab_b));
+        assert!(!needs_refit(&slab_a, &slab_b, None, None, &slab_view));
+
+        // Partial PBC T T F sheared cell: jumping across a sheared periodic face refits in both directions.
+        let sheared_2d_xyz = concat!(
+            "1\nLattice=\"4 0 0 60 4 0 0 0 12\" pbc=\"T T F\"\nO 31.0 2.0 2.0\n",
+            "1\nLattice=\"4 0 0 60 4 0 0 0 12\" pbc=\"T T F\"\nO 34.92 2.2 2.0\n",
+        );
+        let mut sheared_2d = Scene::from_xyz_str("sheared2d.extxyz", sheared_2d_xyz).unwrap();
+        let (mut disp_2d, _, _, _) = rebuild(&mut sheared_2d, 0, None, false);
+        let mut view_2d = View::fit_frame(&disp_2d, width, height, false);
+        view_2d.rotate(35.0, -20.0);
+        let rot_2d = view_2d.rot;
+        for idx in [1, 0] {
+            let prev_bounds = disp_2d.bounds_with_iso(false, None);
+            let (next, _, _, _) = rebuild(&mut sheared_2d, idx, None, false);
+            let next_bounds = next.bounds_with_iso(false, None);
+            assert!(frame_switch_needs_refit(&disp_2d, &next, prev_bounds, next_bounds, &view_2d, (width, height)));
+            disp_2d = next;
+            let ropts = RenderOptions {
+                transparent: true,
+                render_scale: 1.0,
+                show_axes: false,
+                show_colorbar: false,
+                mode: opts.mode,
+                theme: opts.theme,
+                top_inset: TOOLBAR_HEIGHT,
+                bottom_inset: STATUS_BAR_HEIGHT,
+                show_cell: false,
+                dim_fixed: true,
+                show_spins: false,
+                active_mode: None,
+                phase_offset: 0.0,
+                amplitude: 1.0,
+                show_arrows: false,
+                iso_mesh: None,
+                iso_style: o_settings.style,
+                iso_opacity: o_settings.opacity,
+                iso_flip_sign: o_settings.flip_color_sign,
+                iso_colormap: o_settings.colormap,
+                selected: &[],
+            };
+            canvas.draw(&disp_2d, &view_2d, &ropts);
+            assert!(!canvas.to_rgba_bytes(1).as_chunks::<4>().0.iter().any(|p| p[3] == 255));
+            view_2d.refit_preserving_orientation_with_iso(&disp_2d, None, width, height, false);
+            assert_eq!(view_2d.rot, rot_2d);
+            canvas.draw(&disp_2d, &view_2d, &ropts);
+            assert!(canvas.to_rgba_bytes(1).as_chunks::<4>().0.iter().any(|p| p[3] == 255));
+        }
+
+        // Same-cell step with user --zoom 0.5 on 1280x860 viewport preserves user zoom when next frame stays in viewport.
+        let zoom_opts = parse_args(["--no-cell", "--zoom", "0.5"].into_iter().map(OsString::from)).unwrap();
+        let zoom_xyz = concat!(
+            "1\nLattice=\"4 0 0 0 4 0 0 0 4\" pbc=\"T T T\"\nO 40.9 2.0 2.0\n",
+            "1\nLattice=\"4 0 0 0 4 0 0 0 4\" pbc=\"T T T\"\nO 43.1 2.0 2.0\n",
+        );
+        let mut zoom_scene = Scene::from_xyz_str("zoom.extxyz", zoom_xyz).unwrap();
+        let (za, _, _, _) = rebuild(&mut zoom_scene, 0, None, false);
+        let (zb, _, _, _) = rebuild(&mut zoom_scene, 1, None, false);
+        let mut big_canvas = Canvas::with_size(DEFAULT_WIDTH, DEFAULT_HEIGHT);
+        let (big_w, big_h) = (big_canvas.width(), viewport_height(big_canvas.height()));
+        let mut zview = View::fit_frame(&za, big_w, big_h, zoom_opts.show_cell);
+        apply_cli_camera(&mut zview, &zoom_opts);
+        let expected_scale = zview.scale;
+        assert!(!frame_switch_needs_refit(
+            &za,
+            &zb,
+            za.bounds_with_iso(false, None),
+            zb.bounds_with_iso(false, None),
+            &zview,
+            (big_w, big_h),
+        ));
+        assert_eq!(zview.scale, expected_scale);
+        let zropts = RenderOptions {
+            transparent: true,
+            render_scale: 1.0,
+            show_axes: false,
+            show_colorbar: false,
+            mode: zoom_opts.mode,
+            theme: zoom_opts.theme,
+            top_inset: TOOLBAR_HEIGHT,
+            bottom_inset: STATUS_BAR_HEIGHT,
+            show_cell: false,
+            dim_fixed: true,
+            show_spins: false,
+            active_mode: None,
+            phase_offset: 0.0,
+            amplitude: 1.0,
+            show_arrows: false,
+            iso_mesh: None,
+            iso_style: o_settings.style,
+            iso_opacity: o_settings.opacity,
+            iso_flip_sign: o_settings.flip_color_sign,
+            iso_colormap: o_settings.colormap,
+            selected: &[],
+        };
+        big_canvas.draw(&zb, &zview, &zropts);
+        assert!(big_canvas.to_rgba_bytes(1).as_chunks::<4>().0.iter().any(|p| p[3] == 255));
+    }
+
+    #[test]
+    fn showing_periodic_iso_refits_shifted_atom_images_without_changing_rotation() {
+        let opts = parse_args(["--no-iso", "--no-cell"].into_iter().map(OsString::from)).unwrap();
+        let header = "1\nLattice=\"2 0 0 0 2 0 0 0 2\" pbc=\"T T T\"\n";
+        let xyz = format!("{header}H 100.25 0.5 0.75\n{header}H 0.25 0.5 0.75\n");
+        let mut scene = Scene::from_xyz_str("trajectory.extxyz", &xyz).unwrap();
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/cp2kkit-diff-angstrom.cube");
+        scene.attach_cube_for_frame(&path, None, 0).unwrap();
+        let cube = scene.cube.as_ref().unwrap();
+        assert!(cube.periodic && !opts.show_cell);
+        let mut settings = cube.default_iso_settings();
+        settings.visible = opts.show_iso.unwrap();
+        let display = |frame, settings| {
+            scene.build_display_with_bonds(
+                frame, None, active_bond_cfg(&opts, opts.mode), opts.show_fixed, cube_iso_visible(Some(settings), true),
+            )
+        };
+        let raw = display(0, settings);
+        let in_cell_raw = display(1, settings);
+        let mut canvas = Canvas::with_size(256, 192);
+        let (width, height) = (canvas.width(), canvas.height());
+        let mut view = View::fit_frame(&raw, width, height, opts.show_cell);
+        view.rotate(35.0, -20.0);
+        let before_toggle = view;
+        assert!(view.center[0] > 2.0);
+
+        settings.visible = true;
+        let wrapped = display(0, settings);
+        assert!(display_images_changed(&raw, &wrapped));
+        assert!(!display_images_changed(&in_cell_raw, &display(1, settings)));
+        let mesh = cube.extract_isosurface(settings, None, None);
+        let iso = visible_iso_mesh(Some(settings), &mesh, true);
+        view.refit_preserving_orientation_with_iso(&wrapped, iso, width, height, opts.show_cell);
+        assert_eq!(view.rot, before_toggle.rot);
+        assert!(view.center.iter().all(|x| (0.0..=2.0).contains(x)), "{:?}", view.center);
+
+        let ropts = RenderOptions {
+            transparent: true,
+            render_scale: 1.0,
+            show_axes: false,
+            show_colorbar: false,
+            mode: opts.mode,
+            theme: opts.theme,
+            top_inset: 0,
+            bottom_inset: 0,
+            show_cell: opts.show_cell,
+            dim_fixed: true,
+            show_spins: false,
+            active_mode: None,
+            phase_offset: 0.0,
+            amplitude: 1.0,
+            show_arrows: false,
+            iso_mesh: iso,
+            iso_style: settings.style,
+            iso_opacity: settings.opacity,
+            iso_flip_sign: settings.flip_color_sign,
+            iso_colormap: settings.colormap,
+            selected: &[],
+        };
+        canvas.draw(&wrapped, &before_toggle, &ropts);
+        assert!(!canvas.to_rgba_bytes(1).as_chunks::<4>().0.iter().any(|pixel| pixel[3] == 255));
+        canvas.draw(&wrapped, &view, &ropts);
+        assert!(canvas.to_rgba_bytes(1).as_chunks::<4>().0.iter().any(|pixel| pixel[3] == 255));
+    }
 
     #[test]
     fn parses_png_and_initial_scene_options() {
@@ -1832,6 +2733,7 @@ mod tests {
             1.0,
             None,
             false,
+            false,
             true,
             true,
             true,
@@ -1855,7 +2757,7 @@ mod tests {
         let mut show_fixed = true;
         let mut mark_fixed = false;
         let (_, sec_off, _) =
-            format_status_bar(&disp, &[], None, 1.0, None, false, true, show_fixed, mark_fixed);
+            format_status_bar(&disp, &[], None, 1.0, None, false, false, true, show_fixed, mark_fixed);
         assert_eq!(sec_off, "Fixed marks off");
         show_fixed = false; // hide fixed atoms
         let hidden_disp = scene.frames[0].build_display(None, &BondConfig::default(), show_fixed);
@@ -1866,6 +2768,7 @@ mod tests {
             None,
             1.0,
             None,
+            false,
             false,
             true,
             show_fixed,
@@ -1882,6 +2785,7 @@ mod tests {
             1.0,
             None,
             false,
+            false,
             true,
             show_fixed,
             mark_fixed,
@@ -1896,6 +2800,7 @@ mod tests {
             1.0,
             None,
             false,
+            false,
             true,
             show_fixed,
             mark_fixed,
@@ -1909,6 +2814,7 @@ mod tests {
             1.0,
             None,
             false,
+            false,
             true,
             show_fixed,
             mark_fixed,
@@ -1917,7 +2823,7 @@ mod tests {
 
         // No fixed atoms in scene -> omit fixed status completely.
         let (_, sec_no_fixed, _) =
-            format_status_bar(&disp, &[], None, 1.0, None, false, false, true, true);
+            format_status_bar(&disp, &[], None, 1.0, None, false, false, false, true, true);
         assert!(sec_no_fixed.is_empty());
     }
 
@@ -1984,7 +2890,7 @@ mod tests {
         assert_eq!(pick_atom(&disp, &view, w, h, &ropts, p_o[0], p_o[1]), Some(0));
 
         // 2-atom distance measurement status bar & unobstructed label
-        let (p2, _, hi2) = format_status_bar(&disp, &[1, 0], None, 1.0, None, false, false, true, true);
+        let (p2, _, hi2) = format_status_bar(&disp, &[1, 0], None, 1.0, None, false, false, false, true, true);
         assert!(hi2);
         assert_eq!(p2, "H182\u{2013}O181  0.977 \u{00C5}");
 
@@ -2008,7 +2914,7 @@ mod tests {
 
         // 3-atom angle measurement (H182-O181-H183) status bar format & non-overlap with fixed status + Clear (C)
         let (p3, s3, hi3) =
-            format_status_bar(&disp, &[1, 0, 2], None, 1.0, None, false, true, false, true);
+            format_status_bar(&disp, &[1, 0, 2], None, 1.0, None, false, false, true, false, true);
         assert!(hi3);
         assert_eq!(
             p3,
@@ -2111,7 +3017,7 @@ mod tests {
         let dih_scene = Scene::from_xyz_str("h2o2.xyz", dih_xyz).unwrap();
         let dih_disp = dih_scene.frames[0].build_display(None, &BondConfig::default(), true);
         let (p4, _, hi4) =
-            format_status_bar(&dih_disp, &[0, 1, 2, 3], None, 1.0, None, false, false, true, true);
+            format_status_bar(&dih_disp, &[0, 1, 2, 3], None, 1.0, None, false, false, false, true, true);
         assert!(hi4);
         assert_eq!(
             p4,
@@ -2428,11 +3334,11 @@ mod tests {
         // Single-atom status distinguishes partial-component fixed atom from full XYZ fixed atom.
         let disp = frame.build_display(None, &BondConfig::default(), true);
         let (p_full, s_full, _) =
-            format_status_bar(&disp, &[0], None, 1.0, None, false, true, true, true);
+            format_status_bar(&disp, &[0], None, 1.0, None, false, false, true, true, true);
         assert!(p_full.contains("[Fixed]"));
         assert_eq!(s_full, "Fixed marks on");
         let (p_part, _, _) =
-            format_status_bar(&disp, &[2], None, 1.0, None, false, true, true, true);
+            format_status_bar(&disp, &[2], None, 1.0, None, false, false, true, true, true);
         assert!(p_part.contains("[Fixed Z]"));
 
         // Reject unsupported preprocessor directives and out-of-range fixed indices.
@@ -2784,6 +3690,7 @@ mod tests {
             Some(defaults),
             false,
             false,
+            false,
             true,
             true,
         );
@@ -2808,6 +3715,48 @@ mod tests {
         assert_eq!(cli.cube_path, Some(PathBuf::from("delta.cube")));
         assert_eq!(cli.iso_value, Some(0.002));
         assert_eq!(cli.iso_sign, Some(IsoSign::Both));
+    }
+
+    #[test]
+    fn pdb_element_column_is_authoritative_and_atom_name_fallback_uses_alignment() {
+        let atom = |name: &str| format!("ATOM      1 {name} UNK     1       0.000   0.000   0.000  1.00  0.00");
+        let explicit = |name: &str, element: &str| format!("{:<76}{element:>2}", atom(name));
+        for (record, expected) in [
+            (explicit(" F  ", "FE"), "Fe"),
+            (explicit(" C  ", "CL"), "Cl"),
+            (explicit(" C  ", "CA"), "Ca"),
+            (atom(" CA "), "C"),
+            (atom(" HG "), "H"),
+            (atom("CA  "), "Ca"),
+            (atom("FE1 "), "Fe"),
+            (atom(" ZN "), "Zn"),
+            (atom("1HB "), "H"),
+            (atom("HG11"), "H"),
+            (atom("HE21"), "H"),
+            (atom("HO2'"), "H"),
+            (atom("HG  "), "Hg"),
+            (atom("HG1 "), "Hg"),
+            (atom("Hg11"), "Hg"),
+            (explicit("HG11", "HG"), "Hg"),
+            (explicit("HG11", "H"), "H"),
+            (explicit(" Fe ", ""), "Fe"),
+        ] {
+            let scene = crate::formats::parse_pdb_str("atom.pdb", &record).unwrap();
+            assert_eq!(scene.frames[0].atoms[0].symbol, expected, "{record}");
+        }
+        let err = crate::formats::parse_pdb_str("atom.pdb", &explicit(" C  ", "XX")).unwrap_err();
+        assert!(err.contains("invalid explicit PDB element"), "{err}");
+    }
+
+    #[test]
+    fn malformed_pdb_atom_columns_return_errors() {
+        for (record, expected) in [
+            ("ATOM      1  C   UNK", "truncated"),
+            ("ATOM      1  C   UNK     1       0.000   0.00é   0.000  1.00  0.00", "non-ASCII"),
+        ] {
+            let err = crate::formats::parse_pdb_str("atom.pdb", record).unwrap_err();
+            assert!(err.contains(expected), "{err}");
+        }
     }
 
     #[test]
@@ -2986,9 +3935,9 @@ ENDMDL
         assert_eq!(atoms[1].magnetization, Some(-4.0));
         assert_eq!(atoms[2].magnetization, None);
         let disp = mag_scene.frames[0].build_display(None, &BondConfig::default(), true);
-        let (p_up, _, _) = format_status_bar(&disp, &[0], None, 1.0, None, false, false, true, true);
+        let (p_up, _, _) = format_status_bar(&disp, &[0], None, 1.0, None, false, false, false, true, true);
         assert!(p_up.contains("M=+4.0"));
-        let (p_dn, _, _) = format_status_bar(&disp, &[1], None, 1.0, None, false, false, true, true);
+        let (p_dn, _, _) = format_status_bar(&disp, &[1], None, 1.0, None, false, false, false, true, true);
         assert!(p_dn.contains("M=-4.0"));
 
         let mut canvas = Canvas::with_size(640, 480);

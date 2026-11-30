@@ -1,9 +1,7 @@
 use crate::elements;
-use crate::scene::{Atom, Frame, Point, Scene, VibrationMode};
+use crate::scene::{Atom, BOHR_TO_ANGSTROM, Frame, Point, Scene, VibrationMode};
 use std::fs;
 use std::path::Path;
-
-const BOHR_TO_ANGSTROM: f32 = 0.529177210903;
 
 /// Parses a read-only Molden vibration file (e.g. CP2K `*-VIBRATIONS-1.mol`).
 ///
@@ -86,12 +84,19 @@ pub fn parse_molden_str(title: &str, text: &str) -> Result<Scene, String> {
                         "malformed Molden [Atoms] record at line {line_no}: {line}"
                     ));
                 }
-                let style = elements::lookup(fields[0]).ok_or_else(|| {
-                    format!(
-                        "unsupported element {:?} in Molden [Atoms] at line {line_no}",
-                        fields[0]
-                    )
-                })?;
+                let style = elements::lookup_ignore_ascii_case(fields[0])
+                    .or_else(|| {
+                        fields[2]
+                            .parse::<usize>()
+                            .ok()
+                            .and_then(elements::lookup_by_atomic_number)
+                    })
+                    .ok_or_else(|| {
+                        format!(
+                            "unsupported element {:?} in Molden [Atoms] at line {line_no}",
+                            fields[0]
+                        )
+                    })?;
                 let x = parse_finite(fields[3], line_no)? * factor;
                 let y = parse_finite(fields[4], line_no)? * factor;
                 let z = parse_finite(fields[5], line_no)? * factor;
@@ -115,12 +120,14 @@ pub fn parse_molden_str(title: &str, text: &str) -> Result<Scene, String> {
                         "malformed Molden [FR-COORD] record at line {line_no}: {line}"
                     ));
                 }
-                let style = elements::lookup(fields[0]).ok_or_else(|| {
-                    format!(
-                        "unsupported element {:?} in Molden [FR-COORD] at line {line_no}",
-                        fields[0]
-                    )
-                })?;
+                let style = elements::lookup_ignore_ascii_case(fields[0])
+                    .or_else(|| elements::infer_from_label(fields[0]))
+                    .ok_or_else(|| {
+                        format!(
+                            "unsupported element {:?} in Molden [FR-COORD] at line {line_no}",
+                            fields[0]
+                        )
+                    })?;
                 let x = parse_finite(fields[1], line_no)? * BOHR_TO_ANGSTROM;
                 let y = parse_finite(fields[2], line_no)? * BOHR_TO_ANGSTROM;
                 let z = parse_finite(fields[3], line_no)? * BOHR_TO_ANGSTROM;
@@ -235,6 +242,7 @@ pub fn parse_molden_str(title: &str, text: &str) -> Result<Scene, String> {
         modes,
         cube: None,
         color_cube: None,
+        source_paths: Vec::new(),
     })
 }
 
@@ -251,4 +259,43 @@ fn parse_finite(tok: &str, line_no: usize) -> Result<f32, String> {
         return Err(format!("non-finite numeric value {tok:?} at line {line_no}"));
     }
     Ok(val)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn molden(atoms: &str, fr_coords: &str) -> Result<Scene, String> {
+        let text = format!(
+            "[Molden Format]\n[Atoms] Angs\n{atoms}\n[FR-COORD]\n{fr_coords}\n\
+             [FREQ]\n100\n[FR-NORM-COORD]\nvibration 1\n0 0 0\n0 0 0\n"
+        );
+        parse_molden_str("test.mol", &text)
+    }
+
+    #[test]
+    fn custom_labels_use_atomic_numbers_and_fr_coord_prefixes() {
+        let scene = molden("Fe1 1 26 0 0 0\nO_1 2 8 0 0 0", "Fe1 0 0 0\nO_1 1 0 0").unwrap();
+        let atoms = &scene.frames[0].atoms;
+        assert_eq!(atoms[0].symbol, "Fe");
+        assert_eq!(atoms[1].symbol, "O");
+        assert_eq!(atoms[1].position[0], BOHR_TO_ANGSTROM);
+    }
+
+    #[test]
+    fn uppercase_labels_are_recognized_in_both_sections() {
+        let scene = molden("FE 1 26 0 0 0\nGA 2 31 0 0 0", "FE 0 0 0\nGA 0 0 0").unwrap();
+        assert_eq!(scene.frames[0].atoms[0].symbol, "Fe");
+        assert_eq!(scene.frames[0].atoms[1].symbol, "Ga");
+    }
+
+    #[test]
+    fn invalid_labels_and_section_mismatch_are_rejected() {
+        for z in ["0", "119", "invalid"] {
+            let err = molden(&format!("Ghost 1 {z} 0 0 0"), "O 0 0 0").unwrap_err();
+            assert!(err.contains("unsupported element \"Ghost\" in Molden [Atoms]"));
+        }
+        let err = molden("Fe1 1 26 0 0 0\nO_1 2 8 0 0 0", "O 0 0 0\nFe 0 0 0").unwrap_err();
+        assert!(err.contains("atom counts or element order do not match"));
+    }
 }

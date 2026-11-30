@@ -1,12 +1,12 @@
 use crate::elements;
-use crate::scene::{Atom, Boundary, Frame, Point, Scene};
+use crate::scene::{Atom, BOHR_TO_ANGSTROM, Boundary, Frame, Point, Scene};
 use std::fs;
 use std::path::Path;
 
-const BOHR_TO_ANGSTROM: f32 = 0.529_177_249;
-const MAX_ISO_TRIANGLES: usize = 240_000;
-// Absolute Cartesian tolerance in Å for the origin and farthest grid samples.
+pub const MAX_ISO_TRIANGLES: usize = 240_000;
+// Base Cartesian tolerance in Å, with allowance for accumulated F12.6 Bohr step rounding.
 const GRID_MATCH_ATOL: f32 = 1e-4;
+const STEP_ROUNDING_ATOL_PER_VOXEL: f64 = 5e-7;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LengthUnit {
@@ -220,6 +220,7 @@ pub struct CubeGrid {
     pub dims: [usize; 3],
     pub step: [Point; 3],
     pub periodic: bool,
+    pub reference_atoms: Vec<Atom>,
     pub values: Vec<f32>,
     pub min_val: f32,
     pub max_val: f32,
@@ -244,21 +245,37 @@ pub struct IsoMesh {
 
 impl CubeGrid {
     pub fn same_sampling_grid(&self, other: &Self) -> bool {
-        self.dims == other.dims && (0..3).all(|component| {
-            let origin_error = (self.origin[component] - other.origin[component]).abs();
-            let step_error: f32 = (0..3).map(|axis| {
-                (self.dims[axis] - 1) as f32
-                    * (self.step[axis][component] - other.step[axis][component]).abs()
-            }).sum();
-            origin_error + step_error <= GRID_MATCH_ATOL
-        })
+        let span = self.dims[0]
+            .saturating_add(self.dims[1])
+            .saturating_add(self.dims[2])
+            .saturating_sub(3);
+        let tolerance = f64::from(GRID_MATCH_ATOL).max(span as f64 * STEP_ROUNDING_ATOL_PER_VOXEL);
+        self.dims == other.dims
+            && (0..3).all(|component| {
+                let origin_error = (f64::from(self.origin[component])
+                    - f64::from(other.origin[component]))
+                .abs();
+                let step_error: f64 = (0..3)
+                    .map(|axis| {
+                        self.dims[axis].saturating_sub(1) as f64
+                            * (f64::from(self.step[axis][component])
+                                - f64::from(other.step[axis][component]))
+                            .abs()
+                    })
+                    .sum();
+                origin_error + step_error <= tolerance
+            })
     }
 
     pub fn matches_periodic_cell(&self, cell: &[Point; 3]) -> bool {
         self.origin.iter().all(|v| v.abs() <= GRID_MATCH_ATOL)
-            && (0..3).all(|axis| (0..3).all(|j| {
-                (self.dims[axis] as f32 * self.step[axis][j] - cell[axis][j]).abs() <= GRID_MATCH_ATOL
-            }))
+            && (0..3).all(|axis| {
+                let n = self.dims[axis] as f64;
+                let tolerance = f64::from(GRID_MATCH_ATOL).max(n * STEP_ROUNDING_ATOL_PER_VOXEL);
+                (0..3).all(|j| {
+                    (n * f64::from(self.step[axis][j]) - f64::from(cell[axis][j])).abs() <= tolerance
+                })
+            })
     }
 
     pub fn abs_max(&self) -> f32 {
@@ -615,7 +632,7 @@ impl CubeGrid {
                                 &mut triangles,
                             );
                         }
-                        if triangles.len() >= MAX_ISO_TRIANGLES {
+                        if triangles.len() > MAX_ISO_TRIANGLES {
                             triangles.truncate(MAX_ISO_TRIANGLES);
                             truncated = true;
                             break;
@@ -872,9 +889,9 @@ pub fn load_cube_grid_only(path: &Path, length_unit: Option<LengthUnit>) -> Resu
 
 pub fn parse_cube_bytes(title: &str, bytes: &[u8], length_unit: Option<LengthUnit>) -> Result<Scene, String> {
     let mut cursor = 0usize;
-    let comment1 = read_line(bytes, &mut cursor)
+    let comment1 = read_line(bytes, &mut cursor)?
         .ok_or_else(|| "CUBE file is empty (missing comment line 1)".to_string())?;
-    let comment2 = read_line(bytes, &mut cursor)
+    let comment2 = read_line(bytes, &mut cursor)?
         .ok_or_else(|| "CUBE file truncated (missing comment line 2)".to_string())?;
     let cp2k_header = comment1.trim() == "-Quickstep-";
     let declared_unit = if comment1.starts_with("cp2kkit cube-diff ") {
@@ -888,7 +905,7 @@ pub fn parse_cube_bytes(title: &str, bytes: &[u8], length_unit: Option<LengthUni
         None
     };
 
-    let header3 = read_line(bytes, &mut cursor)
+    let header3 = read_line(bytes, &mut cursor)?
         .ok_or_else(|| "CUBE file truncated (missing atom count and origin line)".to_string())?;
     let h3_toks: Vec<&str> = header3.split_whitespace().collect();
     if h3_toks.len() < 4 {
@@ -898,7 +915,8 @@ pub fn parse_cube_bytes(title: &str, bytes: &[u8], length_unit: Option<LengthUni
         .parse()
         .map_err(|_| format!("invalid CUBE atom count {:?}", h3_toks[0]))?;
     let has_mo_header = natoms_raw < 0;
-    let natoms = natoms_raw.unsigned_abs() as usize;
+    let natoms = usize::try_from(natoms_raw.unsigned_abs())
+        .map_err(|_| format!("CUBE atom count {natoms_raw} does not fit in usize"))?;
     if natoms == 0 {
         return Err("CUBE file has 0 atoms".to_string());
     }
@@ -922,7 +940,7 @@ pub fn parse_cube_bytes(title: &str, bytes: &[u8], length_unit: Option<LengthUni
     let mut step_raw = [[0.0_f32; 3]; 3];
     let mut signed_counts = [0_i64; 3];
     for axis in 0..3 {
-        let line = read_line(bytes, &mut cursor)
+        let line = read_line(bytes, &mut cursor)?
             .ok_or_else(|| format!("CUBE file truncated (missing grid axis {})", axis + 1))?;
         let toks: Vec<&str> = line.split_whitespace().collect();
         if toks.len() < 4 {
@@ -935,7 +953,8 @@ pub fn parse_cube_bytes(title: &str, bytes: &[u8], length_unit: Option<LengthUni
             return Err(format!("CUBE axis {} has 0 voxels", axis + 1));
         }
         signed_counts[axis] = n_raw;
-        dims[axis] = n_raw.unsigned_abs() as usize;
+        dims[axis] = usize::try_from(n_raw.unsigned_abs())
+            .map_err(|_| format!("CUBE axis {} voxel count {n_raw} does not fit in usize", axis + 1))?;
         step_raw[axis] = [
             parse_f32_fortran(toks[1])?,
             parse_f32_fortran(toks[2])?,
@@ -961,9 +980,16 @@ pub fn parse_cube_bytes(title: &str, bytes: &[u8], length_unit: Option<LengthUni
     let origin: Point = origin_raw.map(|v| v * unit_scale);
     let step: [Point; 3] = step_raw.map(|row| row.map(|v| v * unit_scale));
 
+    let remaining_bytes = bytes.len().saturating_sub(cursor);
+    // Five nonempty tokens and four separators require at least nine bytes per atom.
+    if natoms > remaining_bytes / 9 {
+        return Err(format!(
+            "CUBE file truncated: header declares {natoms} atoms, exceeding remaining file data"
+        ));
+    }
     let mut atoms = Vec::with_capacity(natoms);
     for idx in 0..natoms {
-        let line = read_line(bytes, &mut cursor)
+        let line = read_line(bytes, &mut cursor)?
             .ok_or_else(|| format!("CUBE file truncated at atom {}", idx + 1))?;
         let toks: Vec<&str> = line.split_whitespace().collect();
         if toks.len() < 5 {
@@ -972,12 +998,10 @@ pub fn parse_cube_bytes(title: &str, bytes: &[u8], length_unit: Option<LengthUni
         let z: usize = toks[0]
             .parse()
             .map_err(|_| format!("invalid CUBE atomic number {:?}", toks[0]))?;
-        let symbol = if (1..=elements::ELEMENTS.len()).contains(&z) {
-            elements::ELEMENTS[z - 1].symbol.to_string()
-        } else {
-            format!("Z{z}")
-        };
-        let style = elements::style_or_fallback(&symbol);
+        let (symbol, style) = elements::lookup_by_atomic_number(z).map_or_else(
+            || (format!("Z{z}"), &elements::FALLBACK_STYLE),
+            |style| (style.symbol.to_string(), style),
+        );
         let pos: Point = [
             parse_f32_fortran(toks[2])? * unit_scale,
             parse_f32_fortran(toks[3])? * unit_scale,
@@ -1011,7 +1035,7 @@ pub fn parse_cube_bytes(title: &str, bytes: &[u8], length_unit: Option<LengthUni
     let mut data_slice = &bytes[cursor..];
     if has_mo_header {
         // Consume NMO and NMO orbital index tokens from the MO header before grid values.
-        let (nmo_f, rest) = next_glued_token(data_slice)
+        let (nmo_f, rest) = next_glued_token(data_slice)?
             .ok_or_else(|| "CUBE file truncated in MO header".to_string())?;
         let nmo: usize = nmo_f
             .trim()
@@ -1022,16 +1046,16 @@ pub fn parse_cube_bytes(title: &str, bytes: &[u8], length_unit: Option<LengthUni
                 "unsupported multi-orbital CUBE (NMO={nmo}); only single-grid CUBE is supported"
             ));
         }
-        let (_, rest) = next_glued_token(rest)
+        let (_, rest) = next_glued_token(rest)?
             .ok_or_else(|| "CUBE file truncated in MO index header".to_string())?;
         data_slice = rest;
     }
 
-    let mut values = Vec::with_capacity(total);
+    let mut values = Vec::with_capacity(total.min(data_slice.len() / 2 + 1));
     let mut min_val = f32::INFINITY;
     let mut max_val = f32::NEG_INFINITY;
     let mut rem = data_slice;
-    while let Some((tok, next_rem)) = next_glued_token(rem) {
+    while let Some((tok, next_rem)) = next_glued_token(rem)? {
         let v = parse_f32_fortran(tok)?;
         if v < min_val {
             min_val = v;
@@ -1055,11 +1079,16 @@ pub fn parse_cube_bytes(title: &str, bytes: &[u8], length_unit: Option<LengthUni
         ));
     }
 
+    if next_glued_token(rem)?.is_some() {
+        return Err("unexpected trailing volumetric data in CUBE file".to_string());
+    }
+
     let cube = CubeGrid {
         origin,
         dims,
         step,
         periodic: false,
+        reference_atoms: atoms.clone(),
         values,
         min_val,
         max_val,
@@ -1075,12 +1104,13 @@ pub fn parse_cube_bytes(title: &str, bytes: &[u8], length_unit: Option<LengthUni
         modes: Vec::new(),
         cube: Some(cube),
         color_cube: None,
+        source_paths: Vec::new(),
     })
 }
 
-fn read_line<'a>(bytes: &'a [u8], cursor: &mut usize) -> Option<&'a str> {
+fn read_line<'a>(bytes: &'a [u8], cursor: &mut usize) -> Result<Option<&'a str>, String> {
     if *cursor >= bytes.len() {
-        return None;
+        return Ok(None);
     }
     let start = *cursor;
     let mut end = start;
@@ -1093,19 +1123,21 @@ fn read_line<'a>(bytes: &'a [u8], cursor: &mut usize) -> Option<&'a str> {
     } else {
         end
     };
-    std::str::from_utf8(&bytes[start..line_end]).ok()
+    std::str::from_utf8(&bytes[start..line_end])
+        .map(Some)
+        .map_err(|_| "invalid UTF-8 in CUBE header".to_string())
 }
 
 /// Extracts the next numeric token from ASCII bytes, splitting on whitespace OR on a `+`/`-`
 /// sign that starts a glued Fortran fixed-width number (e.g. `0.26275E-018-0.18683E-018`).
 #[inline]
-fn next_glued_token(mut slice: &[u8]) -> Option<(&str, &[u8])> {
+fn next_glued_token(mut slice: &[u8]) -> Result<Option<(&str, &[u8])>, String> {
     let mut start = 0usize;
     while start < slice.len() && slice[start].is_ascii_whitespace() {
         start += 1;
     }
     if start >= slice.len() {
-        return None;
+        return Ok(None);
     }
     slice = &slice[start..];
     let mut end = 1usize;
@@ -1121,8 +1153,9 @@ fn next_glued_token(mut slice: &[u8]) -> Option<(&str, &[u8])> {
         }
         end += 1;
     }
-    let tok = std::str::from_utf8(&slice[..end]).ok()?;
-    Some((tok, &slice[end..]))
+    let tok = std::str::from_utf8(&slice[..end])
+        .map_err(|_| "invalid UTF-8 in CUBE data".to_string())?;
+    Ok(Some((tok, &slice[end..])))
 }
 
 #[inline]
@@ -1159,5 +1192,117 @@ pub fn format_iso_value(val: f32) -> String {
         } else {
             s
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ONE_VOXEL_HEADER: &[u8] =
+        b"Title\nComment\n1 0 0 0\n1 1 0 0\n1 0 1 0\n1 0 0 1\n1 0 0 0 0\n";
+
+    #[test]
+    fn large_grids_allow_rounded_steps_but_reject_mismatches() {
+        // 0.283458505 Bohr, rounded to six decimal places, accumulates more
+        // than 1e-4 Å of error over 400 voxels in a cell of about 60 Å.
+        let rounded_step = 0.283_459 * BOHR_TO_ANGSTROM;
+        let exact_span = (400.0 * 0.283_458_505 * crate::scene::BOHR_TO_ANGSTROM_F64) as f32;
+        let grid = CubeGrid {
+            origin: [0.0; 3],
+            dims: [400; 3],
+            step: [[rounded_step, 0.0, 0.0], [0.0, rounded_step, 0.0], [0.0, 0.0, rounded_step]],
+            periodic: false,
+            reference_atoms: Vec::new(),
+            values: Vec::new(),
+            min_val: 0.0,
+            max_val: 0.0,
+        };
+        let mut cell = [[exact_span, 0.0, 0.0], [0.0, exact_span, 0.0], [0.0, 0.0, exact_span]];
+        assert!(400.0 * rounded_step - exact_span > GRID_MATCH_ATOL);
+        assert!(grid.matches_periodic_cell(&cell));
+        let mut other = grid.clone();
+        other.step[0][0] = exact_span / 400.0;
+        assert!(grid.same_sampling_grid(&other));
+        other.step[0][0] += 0.000_01;
+        assert!(!grid.same_sampling_grid(&other));
+        other.step = grid.step;
+        other.origin[0] = 0.000_15;
+        assert!(!other.matches_periodic_cell(&cell));
+        cell[0][0] += 0.001;
+        assert!(!grid.matches_periodic_cell(&cell));
+    }
+
+    #[test]
+    fn trailing_whitespace_is_allowed_but_extra_values_are_not() {
+        let text = [ONE_VOXEL_HEADER, b"0\t \r\n"].concat();
+        let scene = parse_cube_bytes("test.cube", &text, None).unwrap();
+        assert_eq!(scene.cube.unwrap().values, [0.0]);
+        let text = [ONE_VOXEL_HEADER, b"0-1\n"].concat();
+        assert!(parse_cube_bytes("test.cube", &text, None).unwrap_err().contains("unexpected trailing volumetric data"));
+    }
+
+    #[test]
+    fn invalid_utf8_is_reported_in_headers_and_data() {
+        let mut header = ONE_VOXEL_HEADER.to_vec();
+        header[0] = 0xff;
+        assert!(parse_cube_bytes("test.cube", &header, None).unwrap_err().contains("invalid UTF-8 in CUBE header"));
+        for data in [b"\xff".as_slice(), b"0 \xff"] {
+            let text = [ONE_VOXEL_HEADER, data].concat();
+            assert!(parse_cube_bytes("test.cube", &text, None).unwrap_err().contains("invalid UTF-8 in CUBE data"));
+        }
+    }
+
+    #[test]
+    fn malformed_atom_counts_fail_before_allocation() {
+        for count in [i64::MAX, i64::MIN, 1_000_000] {
+            let text = format!(
+                "Title\nComment\n{count} 0 0 0\n1 1 0 0\n1 0 1 0\n1 0 0 1\n1 0 0 0 0\n0\n"
+            );
+            let err = parse_cube_bytes("short.cube", text.as_bytes(), None).unwrap_err();
+            assert!(
+                err.contains("exceeding remaining file data") || err.contains("does not fit in usize"),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn short_voxel_data_with_large_grid_reports_truncation() {
+        let text = b"Title\nComment\n1 0 0 0\n400 1 0 0\n400 0 1 0\n400 0 0 1\n1 0 0 0 0\n0\n";
+        let err = parse_cube_bytes("short.cube", text, None).unwrap_err();
+        assert!(err.contains("expected 64000000 values (400x400x400), got 1"), "{err}");
+    }
+
+    #[test]
+    fn exact_max_iso_triangles_is_not_truncated() {
+        let make_grid = |nx: usize, ny: usize| {
+            let mut values = Vec::with_capacity(nx * ny * 2);
+            for _ in 0..(nx * ny) {
+                values.push(0.0);
+                values.push(1.0);
+            }
+            CubeGrid {
+                origin: [0.0; 3],
+                dims: [nx, ny, 2],
+                step: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+                periodic: false,
+                reference_atoms: Vec::new(),
+                values,
+                min_val: 0.0,
+                max_val: 1.0,
+            }
+        };
+        let mut settings = make_grid(2, 2).default_iso_settings();
+        settings.value = 0.5;
+        settings.sign = IsoSign::Positive;
+
+        let exact = make_grid(201, 151).extract_isosurface(settings, None, None);
+        assert_eq!(exact.triangles.len(), MAX_ISO_TRIANGLES);
+        assert!(!exact.truncated);
+
+        let over = make_grid(202, 151).extract_isosurface(settings, None, None);
+        assert_eq!(over.triangles.len(), MAX_ISO_TRIANGLES);
+        assert!(over.truncated);
     }
 }

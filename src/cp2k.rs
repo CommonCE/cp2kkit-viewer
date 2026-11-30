@@ -1,10 +1,8 @@
 use crate::elements;
-use crate::scene::{Atom, Frame, Point, Scene};
+use crate::scene::{Atom, BOHR_TO_ANGSTROM, Frame, Point, Scene, parse_xyz_frames_with_resolver};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-
-const BOHR_TO_ANGSTROM: f32 = 0.529177210903;
 
 /// Parses a CP2K `.inp` or `.restart` file read-only into a `Scene`.
 ///
@@ -31,6 +29,7 @@ pub fn load_cp2k_file(path: &Path) -> Result<Scene, String> {
 struct FixedBlock {
     components: String,
     list_tokens: Vec<(usize, String)>,
+    has_restraint: bool,
 }
 
 pub fn parse_cp2k_str(title: &str, text: &str, base_dir: Option<&Path>) -> Result<Scene, String> {
@@ -39,7 +38,7 @@ pub fn parse_cp2k_str(title: &str, text: &str, base_dir: Option<&Path>) -> Resul
     let mut cell_rows: Vec<(usize, Vec<String>)> = Vec::new();
     let mut coord_rows: Vec<(usize, Vec<String>)> = Vec::new();
     let mut topo_rows: Vec<(usize, Vec<String>)> = Vec::new();
-    let mut kind_rows: Vec<(Vec<String>, Vec<String>)> = Vec::new();
+    let mut kind_rows = Vec::new();
     let mut fixed_blocks: Vec<FixedBlock> = Vec::new();
     let mut current_fixed: Option<FixedBlock> = None;
 
@@ -71,6 +70,7 @@ pub fn parse_cp2k_str(title: &str, text: &str, base_dir: Option<&Path>) -> Resul
             }
             if open_name == "FIXED_ATOMS"
                 && let Some(block) = current_fixed.take()
+                && !block.has_restraint
             {
                 fixed_blocks.push(block);
             }
@@ -79,7 +79,7 @@ pub fn parse_cp2k_str(title: &str, text: &str, base_dir: Option<&Path>) -> Resul
         if let Some(sec_raw) = head.strip_prefix('&') {
             let sec = sec_raw.to_string();
             if let Some((parent, _)) = stack.last()
-                && matches!(parent.as_str(), "CELL" | "COORD")
+                && (parent == "COORD" || (parent == "CELL" && sec != "CELL_REF"))
             {
                 return Err(format!(
                     "nested section &{sec} inside &{parent} is unsupported at line {line_no}"
@@ -99,25 +99,47 @@ pub fn parse_cp2k_str(title: &str, text: &str, base_dir: Option<&Path>) -> Resul
             if sec == "FIXED_ATOMS" && in_constraint {
                 current_fixed = Some(FixedBlock {
                     components: "XYZ".to_string(),
-                    list_tokens: Vec::new(),
+                    ..FixedBlock::default()
                 });
+            } else if sec == "RESTRAINT"
+                && stack.last().is_some_and(|(parent, _)| parent == "FIXED_ATOMS")
+                && let Some(block) = current_fixed.as_mut()
+            {
+                block.has_restraint = true;
             }
             stack.push((sec, fields[1..].to_vec()));
             continue;
         }
 
         if let Some(block) = current_fixed.as_mut() {
-            let key = head.as_str();
-            if key == "COMPONENTS_TO_FIX" {
-                if fields.len() != 2 {
-                    return Err(format!(
-                        "COMPONENTS_TO_FIX expects one value at line {line_no}"
-                    ));
-                }
-                block.components = normalize_components(&fields[1], line_no)?;
-            } else if key == "LIST" {
-                for tok in &fields[1..] {
-                    block.list_tokens.push((line_no, tok.clone()));
+            if stack.last().is_some_and(|(section, _)| section == "FIXED_ATOMS") {
+                let key = head.as_str();
+                match key {
+                    "COMPONENTS_TO_FIX" => {
+                        if fields.len() != 2 {
+                            return Err(format!(
+                                "COMPONENTS_TO_FIX expects one value at line {line_no}"
+                            ));
+                        }
+                        block.components = normalize_components(&fields[1], line_no)?;
+                    }
+                    "LIST" => block
+                        .list_tokens
+                        .extend(fields[1..].iter().cloned().map(|tok| (line_no, tok))),
+                    "MOLNAME" => {
+                        return Err(format!("&FIXED_ATOMS MOLNAME is unsupported at line {line_no}"));
+                    }
+                    "EXCLUDE_QM" | "EXCLUDE_MM"
+                        if !matches!(&fields[1..], [value] if matches!(value.to_ascii_uppercase().as_str(), "F" | "FALSE" | ".FALSE.")) =>
+                    {
+                        return Err(format!("&FIXED_ATOMS {key} expects a single false value at line {line_no}"));
+                    }
+                    "MM_SUBSYS" | "QM_SUBSYS"
+                        if !matches!(&fields[1..], [value] if value.eq_ignore_ascii_case("ATOMIC")) =>
+                    {
+                        return Err(format!("&FIXED_ATOMS {key} expects a single ATOMIC value at line {line_no}"));
+                    }
+                    _ => {}
                 }
             }
             continue;
@@ -129,7 +151,7 @@ pub fn parse_cp2k_str(title: &str, text: &str, base_dir: Option<&Path>) -> Resul
                 "CELL" => cell_rows.push((line_no, fields)),
                 "COORD" => coord_rows.push((line_no, fields)),
                 "TOPOLOGY" => topo_rows.push((line_no, fields)),
-                "KIND" => kind_rows.push((stack[stack.len() - 1].1.clone(), fields)),
+                "KIND" => kind_rows.push((line_no, stack[stack.len() - 1].1.clone(), fields)),
                 _ => {}
             }
         }
@@ -146,24 +168,25 @@ pub fn parse_cp2k_str(title: &str, text: &str, base_dir: Option<&Path>) -> Resul
 
     let mut kinds: HashMap<String, String> = HashMap::new();
     let mut kind_mags: HashMap<String, f32> = HashMap::new();
-    for (kind_args, fields) in kind_rows {
+    for (line_no, kind_args, fields) in kind_rows {
         if kind_args.len() != 1 || fields.len() != 2 {
             continue;
         }
         if fields[0].eq_ignore_ascii_case("ELEMENT") {
             kinds.insert(kind_args[0].clone(), fields[1].clone());
         } else if fields[0].eq_ignore_ascii_case("MAGNETIZATION") {
-            let val = parse_f32_token(&fields[1], 0)?;
+            let val = parse_f32_token(&fields[1], line_no)?;
             kind_mags.insert(kind_args[0].clone(), val);
         }
     }
 
     let (cell, pbc, periodic_str) = parse_cell_rows(&cell_rows)?;
 
-    let mut atoms = if !coord_rows.is_empty() {
-        parse_coord_rows(&coord_rows, &kinds, &kind_mags, cell)?
+    let (mut atoms, source_paths) = if !coord_rows.is_empty() {
+        (parse_coord_rows(&coord_rows, &kinds, &kind_mags, cell)?, Vec::new())
     } else if !topo_rows.is_empty() {
-        load_topology_coords(&topo_rows, &kinds, &kind_mags, base_dir)?
+        let (atoms, path) = load_topology_coords(&topo_rows, &kinds, &kind_mags, base_dir)?;
+        (atoms, vec![path])
     } else {
         return Err("CP2K &SUBSYS lacks both inline &COORD and &TOPOLOGY COORD_FILE_NAME".to_string());
     };
@@ -180,6 +203,7 @@ pub fn parse_cp2k_str(title: &str, text: &str, base_dir: Option<&Path>) -> Resul
         modes: Vec::new(),
         cube: None,
         color_cube: None,
+        source_paths,
     })
 }
 
@@ -410,9 +434,25 @@ fn parse_cell_rows(
     Ok((lattice, pbc, periodic))
 }
 
-fn resolve_element(kind_label: &str, kinds: &HashMap<String, String>) -> Option<&'static elements::ElementStyle> {
-    let mapped = kinds.get(kind_label).map(String::as_str).unwrap_or(kind_label);
-    elements::lookup(mapped)
+fn lookup_kind<'a, T>(label: &str, kinds: &'a HashMap<String, T>) -> Option<&'a T> {
+    kinds.get(label).or_else(|| {
+        // Break ties deterministically if labels differ only in case.
+        kinds.iter()
+            .filter(|(key, _)| key.eq_ignore_ascii_case(label))
+            .min_by_key(|(key, _)| *key)
+            .map(|(_, value)| value)
+    })
+}
+
+fn resolve_element(
+    kind_label: &str,
+    kinds: &HashMap<String, String>,
+) -> Option<&'static elements::ElementStyle> {
+    if let Some(mapped) = lookup_kind(kind_label, kinds) {
+        return elements::lookup_ignore_ascii_case(mapped);
+    }
+    elements::lookup_ignore_ascii_case(kind_label)
+        .or_else(|| elements::infer_from_label(kind_label))
 }
 
 fn parse_coord_rows(
@@ -499,13 +539,7 @@ fn parse_coord_rows(
 }
 
 fn resolve_magnetization(label: &str, kind_mags: &HashMap<String, f32>) -> Option<f32> {
-    if let Some(&v) = kind_mags.get(label) {
-        return Some(v);
-    }
-    kind_mags
-        .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case(label))
-        .map(|(_, &v)| v)
+    lookup_kind(label, kind_mags).copied()
 }
 
 fn load_topology_coords(
@@ -513,7 +547,7 @@ fn load_topology_coords(
     kinds: &HashMap<String, String>,
     kind_mags: &HashMap<String, f32>,
     base_dir: Option<&Path>,
-) -> Result<Vec<Atom>, String> {
+) -> Result<(Vec<Atom>, PathBuf), String> {
     let mut format: Option<String> = None;
     let mut file_name: Option<(usize, String)> = None;
     for (line_no, fields) in topo_rows {
@@ -551,23 +585,16 @@ fn load_topology_coords(
             path.display()
         )
     })?;
-    let mut xyz_scene = Scene::from_xyz_str(&rel, &text)?;
-    let mut frame = xyz_scene.frames.pop().ok_or_else(|| {
+    let frames = parse_xyz_frames_with_resolver(&text, true, |label, line_no| {
+        let style = resolve_element(label, kinds).ok_or_else(|| {
+            format!("unknown KIND {label:?} at line {line_no}; supply &KIND/ELEMENT mapping")
+        })?;
+        Ok((style, resolve_magnetization(label, kind_mags)))
+    })?;
+    let frame = frames.into_iter().next().ok_or_else(|| {
         format!("COORD_FILE_NAME {} contains no XYZ frames", path.display())
     })?;
-    // Apply KIND -> ELEMENT mapping if needed (standard XYZ already validated elements).
-    for atom in &mut frame.atoms {
-        let mag = resolve_magnetization(&atom.symbol, kind_mags);
-        if let Some(style) = resolve_element(&atom.symbol, kinds) {
-            atom.symbol = style.symbol.to_string();
-            atom.rgb = style.rgb;
-            atom.covalent_radius = style.covalent_radius;
-        }
-        if mag.is_some() {
-            atom.magnetization = mag;
-        }
-    }
-    Ok(frame.atoms)
+    Ok((frame.atoms, path))
 }
 
 fn normalize_components(raw: &str, line_no: usize) -> Result<String, String> {
@@ -641,4 +668,122 @@ fn parse_pos_index(tok: &str, line_no: usize) -> Result<usize, String> {
         ));
     }
     Ok(val)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NONPERIODIC: &str = "&CELL\nPERIODIC NONE\n&END CELL\n";
+
+    #[test]
+    fn cell_ref_does_not_override_the_cell() {
+        let input = "&SUBSYS\n&CELL\nABC [bohr] 10 20 30\n&CELL_REF\nABC 90 90 90\n\
+                     PERIODIC NONE\n&END CELL_REF\n&END CELL\n&COORD\nH 0 0 0\n&END COORD\n&END SUBSYS\n";
+        let scene = parse_cp2k_str("test.inp", input, None).unwrap();
+        assert_eq!(scene.frames[0].cell.unwrap()[0][0], 10.0 * BOHR_TO_ANGSTROM);
+        assert_eq!(scene.frames[0].pbc, Some([true; 3]));
+        for invalid in [
+            input.replace("CELL_REF", "OTHER"),
+            input.replace("&COORD\n", "&COORD\n&CELL_REF\n&END CELL_REF\n"),
+        ] {
+            assert!(parse_cp2k_str("test.inp", &invalid, None).unwrap_err().contains("nested section"));
+        }
+    }
+
+    #[test]
+    fn kind_mapping_prefers_exact_case_and_respects_invalid_explicit_elements() {
+        let input = format!(
+            "&SUBSYS\n{NONPERIODIC}&COORD\nfe1 0 0 0\nFE1 1 0 0\nFe1 2 0 0\nO_surf 3 0 0\n\
+             Mn-1 4 0 0\nGA 5 0 0\n&END COORD\n&KIND fe1\nELEMENT co\nMAGNETIZATION 2\n&END KIND\n\
+             &KIND FE1\nELEMENT FE\nMAGNETIZATION 3\n&END KIND\n&END SUBSYS\n"
+        );
+        let scene = parse_cp2k_str("test.inp", &input, None).unwrap();
+        let resolved: Vec<_> = scene.frames[0].atoms.iter()
+            .map(|atom| (atom.symbol.as_str(), atom.magnetization)).collect();
+        assert_eq!(resolved, [
+            ("Co", Some(2.0)), ("Fe", Some(3.0)), ("Fe", Some(3.0)),
+            ("O", None), ("Mn", None), ("Ga", None),
+        ]);
+        for label in ["Ghost", "O1a", "X1"] {
+            assert!(resolve_element(label, &HashMap::new()).is_none());
+        }
+        let invalid = input.replace("ELEMENT co", "ELEMENT Xx");
+        assert!(parse_cp2k_str("test.inp", &invalid, None).unwrap_err().contains("unknown KIND \"fe1\""));
+    }
+
+    #[test]
+    fn invalid_magnetization_reports_input_line() {
+        let input = "&SUBSYS\n&KIND H\nELEMENT H\nMAGNETIZATION nope\n&END KIND\n&END SUBSYS\n";
+        assert!(parse_cp2k_str("test.inp", input, None).unwrap_err().contains("at line 4"));
+    }
+
+    #[test]
+    fn topology_uses_first_frame_and_resolves_raw_kinds() {
+        use std::io::Write;
+
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let name = format!("cp2kkit_viewer_topology_{}_{unique}.xyz", std::process::id());
+        let base_dir = std::env::temp_dir();
+        let path = base_dir.join(&name);
+        let mut file = fs::File::create_new(&path).unwrap();
+        writeln!(file, "\n3\nProperties=pos:R:3:species:S:1\n1 0 0 Fe1\n2 0 0 Fe2\n3 0 0 O_surf\n1\nsecond\nH 9 0 0\ninvalid third frame").unwrap();
+        drop(file);
+        let input = format!(
+            "&SUBSYS\n{NONPERIODIC}&TOPOLOGY\nCOORD_FILE_FORMAT EXTXYZ\nCOORD_FILE_NAME {name}\n\
+             &END TOPOLOGY\n&KIND FE1\nELEMENT fe\nMAGNETIZATION 4\n&END KIND\n\
+             &KIND Fe2\nMAGNETIZATION -4\n&END KIND\n&END SUBSYS\n"
+        );
+        let result = parse_cp2k_str("test.inp", &input, Some(&base_dir));
+        fs::remove_file(&path).unwrap();
+        let scene = result.unwrap();
+        assert_eq!(scene.source_paths, [path]);
+        let atoms = &scene.frames[0].atoms;
+        assert_eq!(atoms.len(), 3);
+        assert_eq!((atoms[0].symbol.as_str(), atoms[0].magnetization), ("Fe", Some(4.0)));
+        assert_eq!((atoms[1].symbol.as_str(), atoms[1].magnetization), ("Fe", Some(-4.0)));
+        assert_eq!((atoms[2].symbol.as_str(), atoms[2].source_index), ("O", 3));
+        assert_eq!(atoms[0].position, [1.0, 0.0, 0.0]);
+    }
+
+    fn fixed_atoms(blocks: &str) -> Result<Scene, String> {
+        let input = format!(
+            "&SUBSYS\n{NONPERIODIC}&COORD\nH 0 0 0\nO 1 0 0\n&END COORD\n&END SUBSYS\n\
+             &MOTION\n&CONSTRAINT\n{blocks}\n&END CONSTRAINT\n&END MOTION\n"
+        );
+        parse_cp2k_str("test.inp", &input, None)
+    }
+
+    #[test]
+    fn restrained_atoms_are_not_fixed_and_child_keywords_are_ignored() {
+        let scene = fixed_atoms(
+            "&FIXED_ATOMS\nLIST 1\n&RESTRAINT\nLIST 999\nCOMPONENTS_TO_FIX bogus\n&END RESTRAINT\n&END FIXED_ATOMS\n\
+             &FIXED_ATOMS\nLIST 2\nCOMPONENTS_TO_FIX Z\n&OTHER\nLIST 1\n&END OTHER\n&END FIXED_ATOMS",
+        ).unwrap();
+        let atoms = &scene.frames[0].atoms;
+        assert!(!atoms[0].fixed);
+        assert!(atoms[1].fixed);
+        assert_eq!(atoms[1].fixed_components.as_deref(), Some("Z"));
+    }
+
+    #[test]
+    fn fixed_atoms_accept_false_exclusions_and_atomic_subsystems_only() {
+        let parse = |line: &str| fixed_atoms(&format!("&FIXED_ATOMS\nLIST 1\n{line}\n&END FIXED_ATOMS"));
+        for key in ["EXCLUDE_QM", "EXCLUDE_MM"] {
+            for value in ["F", "false", ".FALSE."] {
+                assert!(parse(&format!("{key} {value}")).unwrap().frames[0].atoms[0].fixed);
+            }
+            for value in ["", "T", "TRUE", ".TRUE.", "invalid", "F F"] {
+                assert!(parse(&format!("{key} {value}")).unwrap_err().contains(key));
+            }
+        }
+        for key in ["MM_SUBSYS", "QM_SUBSYS"] {
+            assert!(parse(&format!("{key} atomic")).unwrap().frames[0].atoms[0].fixed);
+            for value in ["", "MOLECULAR", "ATOMIC ATOMIC"] {
+                assert!(parse(&format!("{key} {value}")).unwrap_err().contains(key));
+            }
+        }
+        assert!(parse("MOLNAME water").unwrap_err().contains("MOLNAME is unsupported"));
+    }
 }

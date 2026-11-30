@@ -82,7 +82,7 @@ on `PATH`, set `CP2KKIT_VIEWER`, or pass `--viewer PATH`.
 
 - `[FILE.inp|restart|poscar|vasp|gjf|com|cif|pdb|mol|molden|cube|xyz|extxyz|json]`: read-only CP2K `.inp`/`.restart`, VASP5 `POSCAR`/`CONTCAR`/`.vasp`, Gaussian `.gjf`/`.com`, `.cif`, `.pdb`, Molden `.mol`/`.molden` vibrations, Gaussian/CP2K `.cube` volumetric density, XYZ/extXYZ trajectory, or `cp2kkit-viewer-scene-v1` JSON
 - `--cell FILE`: attach periodic cell and `&FIXED_ATOMS` from a matching `.inp`, `.restart`, or `.extxyz` file (requires identical atom count and element order; useful with Molden `.mol` or `.cube`)
-- `--cube FILE`: attach a matching `.cube` volumetric field to a loaded `.inp`/`.restart`/`.xyz` structure
+- `--cube FILE`: attach a `.cube` volumetric field to a loaded structure. Atom count and element order must match the selected frame, and each atom must align within 0.01 Å. Periodic images are accepted only for a fully periodic frame whose cell matches the CUBE grid. The same atom checks apply to `--color-cube`.
 - `--cube-length-unit bohr|angstrom`: assert the spatial unit of the primary CUBE (the `--cube` file when given, otherwise the positional file). A conflicting `-Quickstep-` or cp2kkit difference header is an error.
 - `--color-cube FILE`: map a second scalar field (e.g. `v_hartree` / ESP) onto the primary isosurface. Requires the same atom count, ordered elements, and spatial sampling grid; no registration or resampling of mismatched grids.
 - `--colormap NAME`: select color-map palette (`rainbow`, `rwb`, `coolwarm`, `viridis`, `plasma`, or `inferno`; default `rainbow`; cycle with `K` or inside `Iso ▾`)
@@ -120,10 +120,12 @@ on `PATH`, set `CP2KKIT_VIEWER`, or pass `--viewer PATH`.
 - A standalone CUBE has unknown periodicity and is rendered without wraparound.
   Wrapping is enabled only for an explicit `XYZ` structure cell (provided by
   `--cell` or by the structure used with `--cube`) that matches the zero-aligned
-  `N × step` span, componentwise within `1e-4 Å`. An absent, incompatible or
-  partially periodic cell does not wrap the grid. Dual-CUBE grid matching
-  requires equal dimensions and a conservative accumulated sampling-position
-  difference of at most `1e-4 Å` per Cartesian component.
+  `N × step` span componentwise. An absent, incompatible or partially periodic
+  cell does not wrap the grid. Dual-CUBE matching requires equal dimensions and
+  compares accumulated sampling-position differences per Cartesian component.
+  Both use a base tolerance of `1e-4 Å`, increased slightly with voxel count on
+  large grids to allow for fixed-width step rounding. The periodic origin check
+  stays at `1e-4 Å`.
 
 ## Controls
 
@@ -198,6 +200,12 @@ DISPLAY= cp2kkit-viewer density.cube --render-png density.png \
 | `--no-colorbar` | Omit the color scale for a mapped isosurface. |
 | `--no-axes` | Omit the orientation axes. |
 | `--overwrite` | Allow headless export to replace an existing regular file. Input files and symlinks are never overwritten. |
+
+Headless export refuses to write a PNG if the visible isosurface exceeds the
+240,000-triangle limit or a `--boundary` expansion exceeds the 20,000-atom
+limit. Narrow `--boundary` or use `--hide-fixed` for the atom count, or raise
+`--iso` or use `--no-iso` for the surface. Interactive exports allow the capped
+view but report a warning.
 
 Interactive exports use the current view and scene state, including selections,
 and save to the working directory as `<input-stem>-view-001.png` (or
