@@ -113,7 +113,14 @@ fn selects_trajectory_frames_and_vibrational_phases() {
 }
 
 fn write_dipole(path: &Path) {
-    let mut cube = String::from("Synthetic dipole\nSigned Gaussian lobes\n1 -6 -6 -6\n\
+    write_field(path, |x, y, z| {
+        let lobe = |dx: f64| (-(dx * dx + y * y + z * z)).exp();
+        0.08 * (lobe(x + 2.5) - lobe(x - 2.5))
+    });
+}
+
+fn write_field(path: &Path, field: impl Fn(f64, f64, f64) -> f64) {
+    let mut cube = String::from("Synthetic field\nAngstrom units\n1 -6 -6 -6\n\
         -25 0.5 0 0\n-25 0 0.5 0\n-25 0 0 0.5\n8 8 0 0 0\n");
     for i in 0..25 {
         let x = i as f64 * 0.5 - 6.0;
@@ -121,8 +128,7 @@ fn write_dipole(path: &Path) {
             let y = j as f64 * 0.5 - 6.0;
             for k in 0..25 {
                 let z = k as f64 * 0.5 - 6.0;
-                let lobes = |dx: f64| (-(dx * dx + y * y + z * z)).exp();
-                let value = 0.08 * (lobes(x + 2.5) - lobes(x - 2.5));
+                let value = field(x, y, z);
                 write!(cube, " {value:.7e}").unwrap();
             }
             cube.push('\n');
@@ -182,6 +188,105 @@ fn transparent_isosurface_has_straight_color_without_theme_halos() {
             light_alpha = Some(alphas);
         }
     }
+}
+
+#[test]
+fn mapped_ranges_change_surface_colors_and_accept_negative_min_in_both_forms() {
+    let temp = TempDir::new();
+    let dir = temp.path();
+    write_dipole(&dir.join("dipole.cube"));
+    write_field(&dir.join("esp.cube"), |x, _, _| 0.02 + 0.003 * x);
+    let base = ["dipole.cube", "--view-axis", "z", "--no-cell", "--iso", "0.025",
+        "--color-cube", "esp.cube", "--colormap", "rwb", "--no-colorbar"];
+    let export = |name, extra: &[&str]| render(dir, name, &[&base[..], extra].concat());
+    let auto = export("auto.png", &[]);
+    let equal = export("equal.png", &["--color-range=-0.05:0.05"]);
+    let separated = export("separated.png", &["--color-range", "-0.05:0.05"]);
+    let symmetric = export("symmetric.png", &["--color-symmetric"]);
+    let flipped = export("flipped.png", &["--color-range=-0.05:0.05", "--flip-color-sign"]);
+    assert_eq!(equal.pixels, separated.pixels);
+    assert_ne!(auto.pixels, equal.pixels);
+    assert_ne!(auto.pixels, symmetric.pixels);
+    assert_ne!(symmetric.pixels, equal.pixels);
+    assert_ne!(flipped.pixels, equal.pixels);
+}
+
+#[test]
+fn custom_colorbar_label_replaces_only_the_header() {
+    let temp = TempDir::new();
+    let dir = temp.path();
+    write_dipole(&dir.join("dipole.cube"));
+    let base = ["dipole.cube", "--view-axis", "z", "--no-cell", "--iso", "0.025",
+        "--color-cube", "dipole.cube", "--colormap", "rwb", "--flip-color-sign"];
+    let export = |name, extra: &[&str]| render(dir, name, &[&base[..], extra].concat());
+    let original = export("default.png", &[]);
+    let custom = export("labeled.png", &["--colorbar-label", "ESP (kcal/mol)"]);
+    let title_y = SIZE.1 - 34 - 12;
+    let row_len = SIZE.0 * 3;
+    let title_start = title_y * row_len;
+    let title_end = (title_y + 7) * row_len;
+    assert_eq!(original.pixels[..title_start], custom.pixels[..title_start]);
+    assert_ne!(original.pixels[title_start..title_end], custom.pixels[title_start..title_end]);
+    assert_eq!(original.pixels[title_end..], custom.pixels[title_end..]);
+    let no_bar = export("no-bar.png", &["--no-colorbar"]);
+    let hidden = export("hidden-label.png", &["--no-colorbar", "--colorbar-label", "ESP (eV/e)"]);
+    assert_eq!(no_bar.pixels, hidden.pixels);
+    export("max-label.png", &["--colorbar-label", &"[ESP!]".repeat(8)]);
+}
+
+#[test]
+fn mo_rb_draws_red_and_blue_lobes_in_each_style_and_theme() {
+    let temp = TempDir::new();
+    let dir = temp.path();
+    write_dipole(&dir.join("dipole.cube"));
+    let base = ["dipole.cube", "--view-axis", "z", "--no-cell", "--iso", "0.025", "--iso-sign", "both"];
+    succeeded(run(dir, "default.png", &base));
+    succeeded(run(dir, "vesta.png", &[&base[..], &["--iso-palette", "vesta"]].concat()));
+    assert_eq!(fs::read(dir.join("default.png")).unwrap(), fs::read(dir.join("vesta.png")).unwrap());
+    for theme in ["--light", "--dark"] {
+        for style in ["smooth", "solid", "wireframe"] {
+            let image = render(dir, &format!("{theme}-{style}.png"),
+                &[&base[..], &[theme, "--iso-style", style, "--iso-palette", "mo-rb"]].concat());
+            let mut red = 0;
+            let mut blue = 0;
+            for y in 0..SIZE.1 {
+                for x in 0..SIZE.0 {
+                    if x.abs_diff(SIZE.0 / 2) < 30 {
+                        continue;
+                    }
+                    let [r, g, b] = <[u8; 3]>::try_from(image.pixel(x, y)).unwrap();
+                    red += usize::from(r.saturating_sub(g.max(b)) > 30);
+                    blue += usize::from(b.saturating_sub(r.max(g)) > 45);
+                }
+            }
+            assert!(red > 15 && blue > 15, "missing red/blue lobes in {theme} {style}: {red}/{blue}");
+        }
+    }
+}
+
+#[test]
+fn invalid_surface_color_options_fail_before_export() {
+    let temp = TempDir::new();
+    let dir = temp.path();
+    for (args, error) in [
+        (&["--color-range=-0.05:0.05", "--color-symmetric"][..], "mutually exclusive"),
+        (&["--color-symmetric", "--color-range", "-0.05:0.05"], "mutually exclusive"),
+        (&["--color-range", "1:1"], "MIN < MAX"),
+        (&["--color-range=1:-1"], "MIN < MAX"),
+        (&["--color-range=-inf:0.5"], "finite number"),
+        (&["--color-range=0:NaN"], "finite number"),
+        (&["--color-range=0"], "MIN:MAX"),
+        (&["--color-range"], "missing MIN:MAX"),
+        (&["--colorbar-label", ""], "1..=48 printable ASCII"),
+        (&["--colorbar-label", "ESP\n(kcal/mol)"], "1..=48 printable ASCII"),
+        (&["--colorbar-label", "ESP\t(kcal/mol)"], "1..=48 printable ASCII"),
+        (&["--colorbar-label", "ESP µ"], "1..=48 printable ASCII"),
+        (&["--iso-palette", "rwb"], "invalid --iso-palette"),
+    ] {
+        failed(run(dir, "bad.png", args), error);
+    }
+    failed(run(dir, "bad.png", &["--colorbar-label", &"X".repeat(49)]), "1..=48 printable ASCII");
+    assert!(!dir.join("bad.png").exists());
 }
 
 #[test]

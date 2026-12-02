@@ -1,4 +1,7 @@
-use crate::cube::{ColorMap, DEFAULT_ISO_OPACITY, IsoSettings, IsoSign, IsoStyle, format_iso_value};
+use crate::cube::{
+    ColorMap, ColorRange, DEFAULT_ISO_OPACITY, IsoPalette, IsoSettings, IsoSign, IsoStyle,
+    format_iso_value,
+};
 use crate::elements::DisplayMode;
 use crate::render::{Canvas, Theme, UiRect, draw_text, text_width};
 use crate::scene::{Boundary, VibrationMode};
@@ -1790,6 +1793,8 @@ impl Toolbar {
                         opacity: DEFAULT_ISO_OPACITY,
                         flip_color_sign: false,
                         colormap: ColorMap::Rainbow,
+                        color_range: ColorRange::Auto,
+                        palette: IsoPalette::Vesta,
                     });
                     let abs_max = state
                         .cube_range

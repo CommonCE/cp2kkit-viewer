@@ -83,7 +83,7 @@ on `PATH`, set `CP2KKIT_VIEWER`, or pass `--viewer PATH`.
 - `[FILE.inp|restart|poscar|vasp|gjf|com|cif|pdb|mol|molden|cube|xyz|extxyz|json]`: read-only CP2K `.inp`/`.restart`, VASP5 `POSCAR`/`CONTCAR`/`.vasp`, Gaussian `.gjf`/`.com`, `.cif`, `.pdb`, Molden `.mol`/`.molden` vibrations, Gaussian/CP2K `.cube` volumetric density, XYZ/extXYZ trajectory, or `cp2kkit-viewer-scene-v1` JSON
 - `--cell FILE`: attach periodic cell and `&FIXED_ATOMS` from a matching `.inp`, `.restart`, or `.extxyz` file (requires identical atom count and element order; useful with Molden `.mol` or `.cube`)
 - `--cube FILE`: attach a `.cube` volumetric field to a loaded structure. Atom count and element order must match the selected frame, and each atom must align within 0.01 Å. Periodic images are accepted only for a fully periodic frame whose cell matches the CUBE grid. The same atom checks apply to `--color-cube`.
-- `--cube-length-unit bohr|angstrom`: assert the spatial unit of the primary CUBE (the `--cube` file when given, otherwise the positional file). A conflicting `-Quickstep-` or cp2kkit difference header is an error.
+- `--cube-length-unit bohr|angstrom`: assert the spatial unit of the primary CUBE (the `--cube` file when given, otherwise the positional file). A conflict with a `-Quickstep-` header or with a cp2kkit `cube-diff`, `cube-mo`, or `cube-esp` header is an error.
 - `--color-cube FILE`: map a second scalar field (e.g. `v_hartree` / ESP) onto the primary isosurface. Requires the same atom count, ordered elements, and spatial sampling grid; no registration or resampling of mismatched grids.
 - `--colormap NAME`: select color-map palette (`rainbow`, `rwb`, `coolwarm`, `viridis`, `plasma`, or `inferno`; default `rainbow`; cycle with `K` or inside `Iso ▾`)
 - `--flip-color-sign`: explicitly negate `--color-cube` values (useful for CP2K `V_HARTREE_CUBE`, which has opposite sign to physical ESP; never flipped automatically)
@@ -110,7 +110,8 @@ on `PATH`, set `CP2KKIT_VIEWER`, or pass `--viewer PATH`.
   by name, even when other columns come first; unsupported coordinate layouts
   or rows not matching the declared width are rejected. This does not expand the
   separate Python structure reader's supported extXYZ subset.
-- Standalone CUBEs honor cp2kkit difference and native CP2K length metadata.
+- Standalone CUBEs honor `cube-diff`, `cube-mo`, and `cube-esp` length metadata
+  from cp2kkit, as well as native CP2K length metadata.
   Other untagged CUBEs default to the signed-count convention (positive = bohr,
   negative = angstrom), unless an explicit `--cube-length-unit` overrides it for
   the primary CUBE. `cube-check --view`, `cube-diff --view` and their TUI
@@ -197,6 +198,10 @@ DISPLAY= cp2kkit-viewer density.cube --render-png density.png \
 | `--phase DEG` | Set the starting vibration phase in degrees (default: 0). |
 | `--iso-style smooth\|solid\|wireframe` | Set the initial isosurface style. |
 | `--iso-opacity F` | Set the smooth isosurface opacity (0.15–0.96). |
+| `--iso-palette vesta\|mo-rb\|mo-gp` | Choose unmapped positive/negative lobe colors: yellow/cyan (default), red/blue, or green/purple. Applies to all isosurface styles. |
+| `--color-range MIN:MAX` | Fix the display range for `--color-cube` instead of using the 2nd–98th surface percentiles. Both bounds must be finite, with `MIN < MAX`. Either `--color-range -0.05:0.05` or `--color-range=-0.05:0.05` works. Flipping the mapped values does not change these bounds. |
+| `--color-symmetric` | Use equal-magnitude negative and positive bounds based on the larger absolute 2nd/98th percentile for the current surface. Zero maps to the colormap midpoint. Mutually exclusive with `--color-range`. |
+| `--colorbar-label TEXT` | Replace the colormap title with a single line of 1–48 printable ASCII characters, e.g. `--colorbar-label 'ESP (kcal/mol)'`. |
 | `--no-colorbar` | Omit the color scale for a mapped isosurface. |
 | `--no-axes` | Omit the orientation axes. |
 | `--overwrite` | Allow headless export to replace an existing regular file. Input files and symlinks are never overwritten. |

@@ -95,6 +95,33 @@ impl IsoStyle {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum IsoPalette {
+    #[default]
+    Vesta,
+    MoRb,
+    MoGp,
+}
+
+impl IsoPalette {
+    pub fn parse(spec: &str) -> Result<Self, String> {
+        match spec.to_ascii_lowercase().as_str() {
+            "vesta" => Ok(Self::Vesta),
+            "mo-rb" => Ok(Self::MoRb),
+            "mo-gp" => Ok(Self::MoGp),
+            _ => Err("invalid --iso-palette (expected vesta, mo-rb, or mo-gp)".into()),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum ColorRange {
+    #[default]
+    Auto,
+    Explicit(f32, f32),
+    Symmetric,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ColorMap {
     Rainbow,
@@ -212,6 +239,8 @@ pub struct IsoSettings {
     pub opacity: f32,
     pub flip_color_sign: bool,
     pub colormap: ColorMap,
+    pub color_range: ColorRange,
+    pub palette: IsoPalette,
 }
 
 #[derive(Clone, Debug)]
@@ -241,6 +270,8 @@ pub struct IsoMesh {
     pub has_color_map: bool,
     pub color_min: f32,
     pub color_max: f32,
+    pub custom_color_range: bool,
+    pub palette: IsoPalette,
 }
 
 impl CubeGrid {
@@ -345,6 +376,8 @@ impl CubeGrid {
             opacity: DEFAULT_ISO_OPACITY,
             flip_color_sign: false,
             colormap: ColorMap::Rainbow,
+            color_range: ColorRange::Auto,
+            palette: IsoPalette::Vesta,
         }
     }
 
@@ -654,33 +687,22 @@ impl CubeGrid {
             && let Some(inv_m) = self.inv_step()
         {
             let sign_mul = if settings.flip_color_sign { -1.0_f32 } else { 1.0_f32 };
-            let mut samples = Vec::with_capacity(triangles.len() * 3);
+            let explicit = matches!(settings.color_range, ColorRange::Explicit(..));
+            let mut samples = Vec::with_capacity(if explicit { 0 } else { triangles.len() * 3 });
             for tri in &mut triangles {
                 for k in 0..3 {
                     let v = sign_mul * cc.sample_trilinear_world(tri.p[k], self, &inv_m);
                     tri.color_val[k] = v;
                     if v.is_finite() {
-                        samples.push(v);
+                        has_color_map = true;
+                        if !explicit {
+                            samples.push(v);
+                        }
                     }
                 }
             }
-            if !samples.is_empty() {
-                samples.sort_unstable_by(f32::total_cmp);
-                let n = samples.len();
-                let lo = samples[(n * 2) / 100];
-                let hi = samples[((n - 1) * 98) / 100];
-                let (cmin, cmax) = if hi - lo > 1e-9 {
-                    (lo, hi)
-                } else {
-                    (samples[0], samples[n - 1])
-                };
-                has_color_map = true;
-                color_min = cmin;
-                color_max = if (cmax - cmin).abs() < 1e-9 {
-                    cmin + 1e-6
-                } else {
-                    cmax
-                };
+            if has_color_map {
+                (color_min, color_max) = color_bounds(settings.color_range, &mut samples);
             }
         }
 
@@ -690,7 +712,32 @@ impl CubeGrid {
             has_color_map,
             color_min,
             color_max,
+            custom_color_range: settings.color_range != ColorRange::Auto,
+            palette: settings.palette,
         }
+    }
+}
+
+fn color_bounds(range: ColorRange, samples: &mut [f32]) -> (f32, f32) {
+    if let ColorRange::Explicit(min, max) = range {
+        return (min, max);
+    }
+    samples.sort_unstable_by(f32::total_cmp);
+    let n = samples.len();
+    let lo = samples[(n * 2) / 100];
+    let hi = samples[((n - 1) * 98) / 100];
+    if range == ColorRange::Symmetric {
+        let mut bound = lo.abs().max(hi.abs());
+        if bound == 0.0 {
+            bound = samples[0].abs().max(samples[n - 1].abs());
+            if bound == 0.0 {
+                bound = 1e-6;
+            }
+        }
+        (-bound, bound)
+    } else {
+        let (min, max) = if hi - lo > 1e-9 { (lo, hi) } else { (samples[0], samples[n - 1]) };
+        (min, if (max - min).abs() < 1e-9 { min + 1e-6 } else { max })
     }
 }
 
@@ -894,7 +941,9 @@ pub fn parse_cube_bytes(title: &str, bytes: &[u8], length_unit: Option<LengthUni
     let comment2 = read_line(bytes, &mut cursor)?
         .ok_or_else(|| "CUBE file truncated (missing comment line 2)".to_string())?;
     let cp2k_header = comment1.trim() == "-Quickstep-";
-    let declared_unit = if comment1.starts_with("cp2kkit cube-diff ") {
+    let declared_unit = if ["cp2kkit cube-diff ", "cp2kkit cube-mo ", "cp2kkit cube-esp "]
+        .into_iter().any(|prefix| comment1.starts_with(prefix))
+    {
         let unit = comment2.split_ascii_whitespace()
             .find_map(|token| token.strip_prefix("length_unit="))
             .ok_or_else(|| "cp2kkit CUBE header is missing length_unit".to_string())?;
@@ -1201,6 +1250,93 @@ mod tests {
 
     const ONE_VOXEL_HEADER: &[u8] =
         b"Title\nComment\n1 0 0 0\n1 1 0 0\n1 0 1 0\n1 0 0 1\n1 0 0 0 0\n";
+
+    #[test]
+    fn cp2kkit_mo_and_esp_headers_declare_length_units() {
+        for producer in ["cube-mo", "cube-esp"] {
+            for (unit, count, other) in [
+                (LengthUnit::Angstrom, 1, LengthUnit::Bohr),
+                (LengthUnit::Bohr, -1, LengthUnit::Angstrom),
+            ] {
+                let name = if unit == LengthUnit::Bohr { "bohr" } else { "angstrom" };
+                let text = format!("cp2kkit {producer} test\nfield=test length_unit={name};\n\
+                    1 1 0 0\n{count} 1 0 0\n{count} 0 1 0\n{count} 0 0 1\n1 0 2 0 0\n0\n");
+                for explicit in [None, Some(unit)] {
+                    let grid = parse_cube_bytes("test.cube", text.as_bytes(), explicit).unwrap().cube.unwrap();
+                    assert_eq!(grid.origin[0], unit.to_angstrom());
+                    assert_eq!(grid.step[1][1], unit.to_angstrom());
+                    assert_eq!(grid.reference_atoms[0].position[0], 2.0 * unit.to_angstrom());
+                }
+                let err = parse_cube_bytes("test.cube", text.as_bytes(), Some(other)).unwrap_err();
+                assert!(err.contains("explicit CUBE length unit conflicts"), "{err}");
+                for (metadata, expected) in [("", "missing length_unit"), ("length_unit=nm", "invalid CUBE length unit")] {
+                    let invalid = text.replace(&format!("length_unit={name};"), metadata);
+                    let err = parse_cube_bytes("test.cube", invalid.as_bytes(), None).unwrap_err();
+                    assert!(err.contains(expected), "{err}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mapped_mesh_keeps_explicit_bounds_and_recomputes_symmetric_bounds() {
+        let grid = CubeGrid {
+            origin: [0.0; 3],
+            dims: [2; 3],
+            step: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            periodic: false,
+            reference_atoms: Vec::new(),
+            values: vec![-1.0, -1.0, -1.0, -1.0, 1.0, 1.0, 1.0, 1.0],
+            min_val: -1.0,
+            max_val: 1.0,
+        };
+        let mut colors = grid.clone();
+        colors.values = vec![1.0, 1.0, 3.0, 3.0, 2.0, 2.0, 4.0, 4.0];
+        let mut settings = grid.default_iso_settings();
+        settings.sign = IsoSign::Positive;
+        settings.value = 0.5;
+        settings.color_range = ColorRange::Explicit(-0.25, 1.5);
+        let mesh = grid.extract_isosurface(settings, None, Some(&colors));
+        assert!(mesh.has_color_map);
+        assert_eq!((mesh.color_min, mesh.color_max), (-0.25, 1.5));
+        settings.flip_color_sign = true;
+        let flipped = grid.extract_isosurface(settings, None, Some(&colors));
+        assert_eq!((flipped.color_min, flipped.color_max), (-0.25, 1.5));
+        for (raw, flipped) in mesh.triangles.iter().zip(&flipped.triangles) {
+            assert_eq!(raw.color_val.map(|v| -v), flipped.color_val);
+        }
+
+        settings.color_range = ColorRange::Symmetric;
+        let signed = grid.extract_isosurface(settings, None, Some(&colors));
+        assert_eq!((signed.color_min, signed.color_max), (-3.75, 3.75));
+        settings.flip_color_sign = false;
+        settings.sign = IsoSign::Negative;
+        settings.value = 0.75;
+        let regenerated = grid.extract_isosurface(settings, None, Some(&colors));
+        assert_eq!((regenerated.color_min, regenerated.color_max), (-3.125, 3.125));
+        assert!(!grid.extract_isosurface(settings, None, None).has_color_map);
+    }
+
+    #[test]
+    fn symmetric_bounds_use_percentiles_then_fall_back_for_zero_bound() {
+        let mut samples = [2.0; 100];
+        samples[0] = -100.0;
+        samples[99] = 200.0;
+        assert_eq!(color_bounds(ColorRange::Symmetric, &mut samples), (-2.0, 2.0));
+        let mut samples = [0.0; 100];
+        samples[99] = 4.0;
+        assert_eq!(color_bounds(ColorRange::Symmetric, &mut samples), (-4.0, 4.0));
+        assert_eq!(color_bounds(ColorRange::Symmetric, &mut [0.0]), (-1e-6, 1e-6));
+    }
+
+    #[test]
+    fn iso_palette_names_parse() {
+        assert_eq!(IsoPalette::default(), IsoPalette::Vesta);
+        for (name, palette) in [("vesta", IsoPalette::Vesta), ("mo-rb", IsoPalette::MoRb), ("mo-gp", IsoPalette::MoGp)] {
+            assert_eq!(IsoPalette::parse(name), Ok(palette));
+        }
+        assert!(IsoPalette::parse("rwb").unwrap_err().contains("--iso-palette"));
+    }
 
     #[test]
     fn large_grids_allow_rounded_steps_but_reject_mismatches() {

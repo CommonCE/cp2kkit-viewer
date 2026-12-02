@@ -10,8 +10,8 @@ mod scene;
 mod toolbar;
 
 use crate::cube::{
-    ColorMap, DEFAULT_ISO_OPACITY, IsoMesh, IsoSettings, IsoSign, IsoStyle, LengthUnit,
-    MAX_ISO_TRIANGLES, format_iso_value,
+    ColorMap, ColorRange, DEFAULT_ISO_OPACITY, IsoMesh, IsoPalette, IsoSettings, IsoSign,
+    IsoStyle, LengthUnit, MAX_ISO_TRIANGLES, format_iso_value,
 };
 use crate::elements::DisplayMode;
 use crate::render::{
@@ -44,6 +44,9 @@ struct CliOptions {
     color_cube_path: Option<PathBuf>,
     flip_color_sign: bool,
     colormap: ColorMap,
+    color_range: ColorRange,
+    colorbar_label: Option<String>,
+    iso_palette: IsoPalette,
     iso_value: Option<f32>,
     iso_sign: Option<IsoSign>,
     show_iso: Option<bool>,
@@ -79,6 +82,7 @@ struct CliOptions {
 
 const MAX_EXPORT_DIMENSION: usize = 8192;
 const MAX_RENDER_PIXELS: usize = 36_000_000;
+const COLORBAR_LABEL_ERROR: &str = "--colorbar-label requires 1..=48 printable ASCII characters on one line";
 
 fn checked_render_size((w, h): (usize, usize), ss: usize) -> Result<(usize, usize), String> {
     if !(1..=MAX_EXPORT_DIMENSION).contains(&w) || !(1..=MAX_EXPORT_DIMENSION).contains(&h) {
@@ -97,6 +101,16 @@ fn checked_render_size((w, h): (usize, usize), ss: usize) -> Result<(usize, usiz
 fn finite_float(option: &str, value: &str) -> Result<f32, String> {
     value.parse::<f32>().ok().filter(|v| v.is_finite())
         .ok_or_else(|| format!("{option} requires a finite number, got {value:?}"))
+}
+
+fn parse_color_range(value: &str) -> Result<ColorRange, String> {
+    let (min, max) = value.split_once(':').ok_or("--color-range requires MIN:MAX")?;
+    let min = finite_float("--color-range", min.trim())?;
+    let max = finite_float("--color-range", max.trim())?;
+    if min >= max {
+        return Err("--color-range requires MIN < MAX".into());
+    }
+    Ok(ColorRange::Explicit(min, max))
 }
 
 fn positive_integer(option: &str, value: &str, max: usize) -> Result<usize, String> {
@@ -128,6 +142,9 @@ where
         color_cube_path: None,
         flip_color_sign: false,
         colormap: ColorMap::Rainbow,
+        color_range: ColorRange::Auto,
+        colorbar_label: None,
+        iso_palette: IsoPalette::Vesta,
         iso_value: None,
         iso_sign: None,
         show_iso: None,
@@ -301,6 +318,31 @@ where
                 .next()
                 .ok_or_else(|| "missing value after --color-cube (expected .cube file)".to_string())?;
             opts.color_cube_path = Some(PathBuf::from(val));
+        } else if arg == "--color-range" || s.starts_with("--color-range=") {
+            if opts.color_range == ColorRange::Symmetric {
+                return Err("--color-range and --color-symmetric are mutually exclusive".into());
+            }
+            opts.color_range = if let Some(spec) = s.strip_prefix("--color-range=") {
+                parse_color_range(spec)?
+            } else {
+                let val = iter.next().ok_or("missing MIN:MAX after --color-range")?;
+                parse_color_range(&val.to_string_lossy())?
+            };
+        } else if arg == "--color-symmetric" {
+            if matches!(opts.color_range, ColorRange::Explicit(..)) {
+                return Err("--color-range and --color-symmetric are mutually exclusive".into());
+            }
+            opts.color_range = ColorRange::Symmetric;
+        } else if arg == "--colorbar-label" {
+            let label = iter.next().ok_or("missing TEXT after --colorbar-label")?;
+            let label = label.into_string().map_err(|_| COLORBAR_LABEL_ERROR)?;
+            if label.is_empty() || label.len() > 48 || !label.bytes().all(|b| (b' '..=b'~').contains(&b)) {
+                return Err(COLORBAR_LABEL_ERROR.into());
+            }
+            opts.colorbar_label = Some(label);
+        } else if arg == "--iso-palette" {
+            let val = iter.next().ok_or("missing value after --iso-palette (expected vesta, mo-rb, or mo-gp)")?;
+            opts.iso_palette = IsoPalette::parse(&val.to_string_lossy())?;
         } else if arg == "--flip-color-sign" {
             opts.flip_color_sign = true;
         } else if arg == "--colormap" {
@@ -356,9 +398,15 @@ where
 fn usage_text() -> &'static str {
     "usage: cp2kkit-viewer [FILE.inp|restart|poscar|vasp|gjf|com|cif|pdb|mol|molden|cube|xyz|extxyz|json] \
 [--cell FILE] [--cube FILE] [--cube-length-unit bohr|angstrom] [--color-cube FILE] [--colormap rainbow|rwb|coolwarm|viridis|plasma|inferno] \
+[--color-range MIN:MAX | --color-symmetric] [--colorbar-label TEXT] [--iso-palette vesta|mo-rb|mo-gp] \
 [--flip-color-sign] [--iso VAL] [--iso-sign pos|both|neg] [--no-iso] [--no-spins] [--mode ball|space|atoms] \
 [--light|--dark] [--boundary X0:X1,Y0:Y1,Z0:Z1] [--no-cell] [--bond-scale F] [--bond-pair A-B=MIN:MAX] \
 [--no-bond A-B] [--fixed 1-180] [--hide-fixed] [--arrows|--no-arrows] [--smoke-test] [-V|--version] [-h|--help]\n\n\
+Isosurface colors:\n\
+  --color-range MIN:MAX  Fix the mapped display range (also --color-range=MIN:MAX)\n\
+  --color-symmetric      Center the mapped percentile range at zero; excludes --color-range\n\
+  --colorbar-label TEXT  Replace the colorbar title (1..=48 printable ASCII characters)\n\
+  --iso-palette vesta|mo-rb|mo-gp  Set unmapped lobe colors (default: vesta)\n\n\
 PNG export (no X11 window with --render-png):\n\
   --render-png PATH    Render a PNG and exit; cannot be combined with --smoke-test\n\
   --width W --height H Output dimensions, each 1..=8192 (headless default: 1280x860)\n\
@@ -379,7 +427,7 @@ PNG export (no X11 window with --render-png):\n\
 
 fn version_text() -> String {
     let name = option_env!("CARGO_PKG_NAME").unwrap_or("cp2kkit-viewer");
-    let version = option_env!("CARGO_PKG_VERSION").unwrap_or("0.2.1");
+    let version = option_env!("CARGO_PKG_VERSION").unwrap_or("0.2.2");
     format!("{name} {version}")
 }
 
@@ -883,6 +931,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
         s.flip_color_sign = opts.flip_color_sign;
         s.colormap = opts.colormap;
+        s.color_range = opts.color_range;
+        s.palette = opts.iso_palette;
         s
     });
 
@@ -976,6 +1026,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             iso_opacity: iso_settings.map_or(DEFAULT_ISO_OPACITY, |s| s.opacity),
             iso_flip_sign: iso_settings.is_some_and(|s| s.flip_color_sign),
             iso_colormap: iso_settings.map_or(ColorMap::Rainbow, |s| s.colormap),
+            colorbar_label: opts.colorbar_label.as_deref(),
             selected: &selected,
         };
         let (bytes, draw_stats) = render_offscreen_png(&display, &view, size, size, opts.supersample, ropts)?;
@@ -1382,6 +1433,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                         iso_opacity: DEFAULT_ISO_OPACITY,
                         iso_flip_sign: false,
                         iso_colormap: ColorMap::Rainbow,
+                        colorbar_label: None,
                         selected: &selected,
                     };
                     let hit = pick_atom(
@@ -1782,6 +1834,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 iso_opacity: iso_settings.map_or(DEFAULT_ISO_OPACITY, |s| s.opacity),
                 iso_flip_sign: iso_settings.is_some_and(|s| s.flip_color_sign),
                 iso_colormap: iso_settings.map_or(ColorMap::Rainbow, |s| s.colormap),
+                colorbar_label: opts.colorbar_label.as_deref(),
                 selected: &selected,
             };
             if let Some(transparent) = export_requested {
@@ -1989,6 +2042,7 @@ mod tests {
                     iso_opacity: DEFAULT_ISO_OPACITY,
                     iso_flip_sign: false,
                     iso_colormap: ColorMap::Rainbow,
+                    colorbar_label: None,
                     selected: &[],
                 },
             )
@@ -2148,6 +2202,7 @@ mod tests {
                 iso_opacity: settings.opacity,
                 iso_flip_sign: settings.flip_color_sign,
                 iso_colormap: settings.colormap,
+                colorbar_label: None,
                 selected: &[],
             };
             canvas.draw(&display, &view, &ropts);
@@ -2226,6 +2281,7 @@ mod tests {
                 iso_opacity: o_settings.opacity,
                 iso_flip_sign: o_settings.flip_color_sign,
                 iso_colormap: o_settings.colormap,
+                colorbar_label: None,
                 selected: &[],
             };
             canvas.draw(&o_disp, &o_view, &ropts);
@@ -2287,6 +2343,7 @@ mod tests {
                 iso_opacity: o_settings.opacity,
                 iso_flip_sign: o_settings.flip_color_sign,
                 iso_colormap: o_settings.colormap,
+                colorbar_label: None,
                 selected: &[],
             };
             canvas.draw(&pre_disp, &pre_view, &ropts);
@@ -2355,6 +2412,7 @@ mod tests {
                 iso_opacity: o_settings.opacity,
                 iso_flip_sign: o_settings.flip_color_sign,
                 iso_colormap: o_settings.colormap,
+                colorbar_label: None,
                 selected: &[],
             };
             canvas.draw(&disp_2d, &view_2d, &ropts);
@@ -2409,6 +2467,7 @@ mod tests {
             iso_opacity: o_settings.opacity,
             iso_flip_sign: o_settings.flip_color_sign,
             iso_colormap: o_settings.colormap,
+            colorbar_label: None,
             selected: &[],
         };
         big_canvas.draw(&zb, &zview, &zropts);
@@ -2472,6 +2531,7 @@ mod tests {
             iso_opacity: settings.opacity,
             iso_flip_sign: settings.flip_color_sign,
             iso_colormap: settings.colormap,
+            colorbar_label: None,
             selected: &[],
         };
         canvas.draw(&wrapped, &before_toggle, &ropts);
@@ -2715,6 +2775,7 @@ mod tests {
             iso_opacity: DEFAULT_ISO_OPACITY,
             iso_flip_sign: false,
             iso_colormap: ColorMap::Rainbow,
+            colorbar_label: None,
             selected: &[0, 1, 2],
         };
         canvas.draw(&disp, &view, &ropts_cell);
@@ -2884,6 +2945,7 @@ mod tests {
             iso_opacity: DEFAULT_ISO_OPACITY,
             iso_flip_sign: false,
             iso_colormap: ColorMap::Rainbow,
+            colorbar_label: None,
             selected: &[],
         };
         let p_o = view.project(disp.atoms[0].position, w, h, TOOLBAR_HEIGHT, STATUS_BAR_HEIGHT);
@@ -3638,6 +3700,7 @@ mod tests {
             iso_opacity: DEFAULT_ISO_OPACITY,
             iso_flip_sign: false,
             iso_colormap: ColorMap::Rainbow,
+            colorbar_label: None,
             selected: &[],
         };
         canvas.draw(&disp, &view, &base_ropts);
@@ -3963,6 +4026,7 @@ ENDMDL
             iso_opacity: DEFAULT_ISO_OPACITY,
             iso_flip_sign: false,
             iso_colormap: ColorMap::Rainbow,
+            colorbar_label: None,
             selected: &[],
         };
         canvas.draw(&disp, &view, &ropts_spins);

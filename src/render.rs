@@ -1,4 +1,4 @@
-use crate::cube::{ColorMap, IsoMesh, IsoStyle, format_iso_value};
+use crate::cube::{ColorMap, IsoMesh, IsoPalette, IsoStyle, format_iso_value};
 use crate::elements::{DisplayMode, display_radius};
 use crate::scene::{
     DisplayFrame, MAX_PERIODIC_BOND_SEGMENTS, MAX_TOTAL_PERIODIC_BOND_SEGMENTS, Point,
@@ -634,17 +634,28 @@ impl Theme {
         }
     }
 
-    fn iso_rgb(self, positive: bool) -> [u8; 3] {
-        match (self, positive) {
-            // VESTA signature luminous yellow (+ accumulation) and bright cyan (- depletion)
-            (Self::Light, true) => [255, 232, 24],
-            (Self::Light, false) => [20, 218, 242],
-            (Self::Dark, true) => [255, 236, 56],
-            (Self::Dark, false) => [56, 232, 255],
+    fn iso_rgb(self, palette: IsoPalette, positive: bool) -> [u8; 3] {
+        match (palette, self, positive) {
+            (IsoPalette::Vesta, Self::Light, true) => [255, 232, 24],
+            (IsoPalette::Vesta, Self::Light, false) => [20, 218, 242],
+            (IsoPalette::Vesta, Self::Dark, true) => [255, 236, 56],
+            (IsoPalette::Vesta, Self::Dark, false) => [56, 232, 255],
+            (IsoPalette::MoRb, Self::Light, true) => [218, 48, 55],
+            (IsoPalette::MoRb, Self::Light, false) => [43, 98, 220],
+            (IsoPalette::MoRb, Self::Dark, true) => [255, 97, 101],
+            (IsoPalette::MoRb, Self::Dark, false) => [93, 155, 255],
+            (IsoPalette::MoGp, Self::Light, true) => [30, 157, 80],
+            (IsoPalette::MoGp, Self::Light, false) => [147, 58, 196],
+            (IsoPalette::MoGp, Self::Dark, true) => [85, 220, 133],
+            (IsoPalette::MoGp, Self::Dark, false) => [204, 136, 255],
         }
     }
 
-    fn iso_wire_color(self, positive: bool) -> u32 {
+    fn iso_wire_color(self, palette: IsoPalette, positive: bool) -> u32 {
+        if palette != IsoPalette::Vesta {
+            let [r, g, b] = self.iso_rgb(palette, positive);
+            return u32::from_be_bytes([0, r, g, b]);
+        }
         match (self, positive) {
             (Self::Light, true) => 0xcfa000,
             (Self::Light, false) => 0x0099c4,
@@ -688,6 +699,7 @@ pub struct RenderOptions<'a> {
     pub iso_opacity: f32,
     pub iso_flip_sign: bool,
     pub iso_colormap: ColorMap,
+    pub colorbar_label: Option<&'a str>,
     pub selected: &'a [usize],
 }
 
@@ -1730,8 +1742,8 @@ impl Canvas {
         }
 
         if opts.iso_style == IsoStyle::Wireframe {
-            let pos_wire = opts.theme.iso_wire_color(true);
-            let neg_wire = opts.theme.iso_wire_color(false);
+            let pos_wire = opts.theme.iso_wire_color(mesh.palette, true);
+            let neg_wire = opts.theme.iso_wire_color(mesh.palette, false);
             let inv_span = 1.0 / (mesh.color_max - mesh.color_min).max(1e-12);
             for tri in &mesh.triangles {
                 let p0 = view.project(tri.p[0], w, h, opts.top_inset, opts.bottom_inset);
@@ -1742,8 +1754,14 @@ impl Canvas {
                     continue;
                 }
                 let col = if mesh.has_color_map {
-                    let avg = (tri.color_val[0] + tri.color_val[1] + tri.color_val[2]) * (1.0 / 3.0);
-                    let [r, g, b] = opts.iso_colormap.sample((avg - mesh.color_min) * inv_span);
+                    let t = if mesh.custom_color_range {
+                        let avg = tri.color_val.map(f64::from).into_iter().sum::<f64>() / 3.0;
+                        custom_color_position(mesh, avg)
+                    } else {
+                        let avg = (tri.color_val[0] + tri.color_val[1] + tri.color_val[2]) * (1.0 / 3.0);
+                        (avg - mesh.color_min) * inv_span
+                    };
+                    let [r, g, b] = opts.iso_colormap.sample(t);
                     ((r as u32) << 16) | ((g as u32) << 8) | (b as u32)
                 } else if tri.positive {
                     pos_wire
@@ -1755,20 +1773,13 @@ impl Canvas {
                 self.line_dashed(p2, p0, col, false);
             }
             if mesh.has_color_map && opts.show_colorbar {
-                self.draw_color_scale_bar(
-                    mesh.color_min,
-                    mesh.color_max,
-                    opts.iso_colormap,
-                    opts.iso_flip_sign,
-                    opts.theme,
-                    opts.bottom_inset,
-                );
+                self.draw_color_scale_bar(mesh, opts);
             }
             return;
         }
 
-        let pos_rgb = opts.theme.iso_rgb(true);
-        let neg_rgb = opts.theme.iso_rgb(false);
+        let pos_rgb = opts.theme.iso_rgb(mesh.palette, true);
+        let neg_rgb = opts.theme.iso_rgb(mesh.palette, false);
         let smooth = opts.iso_style == IsoStyle::Smooth;
         let base_opacity = opts.iso_opacity.clamp(0.15, 0.96);
 
@@ -1813,7 +1824,7 @@ impl Canvas {
             let n2 = view.rotate_vec(tri.n[2]);
             let rgb = if tri.positive { pos_rgb } else { neg_rgb };
             let cmap = if mesh.has_color_map {
-                Some((tri.color_val, mesh.color_min, mesh.color_max, opts.iso_colormap))
+                Some((tri.color_val, mesh, opts.iso_colormap))
             } else {
                 None
             };
@@ -1848,44 +1859,34 @@ impl Canvas {
         }
 
         if mesh.has_color_map && opts.show_colorbar {
-            self.draw_color_scale_bar(
-                mesh.color_min,
-                mesh.color_max,
-                opts.iso_colormap,
-                opts.iso_flip_sign,
-                opts.theme,
-                opts.bottom_inset,
-            );
+            self.draw_color_scale_bar(mesh, opts);
         }
     }
 
-    fn draw_color_scale_bar(
-        &mut self,
-        cmin: f32,
-        cmax: f32,
-        colormap: ColorMap,
-        flipped: bool,
-        theme: Theme,
-        bottom_inset: usize,
-    ) {
+    fn draw_color_scale_bar(&mut self, mesh: &IsoMesh, opts: &RenderOptions<'_>) {
         let s = self.render_scale.round().max(1.0) as i32;
-        let bar_w = 184 * s;
+        let mut bar_w = 184 * s;
         let bar_h = 12 * s;
         let pad_x = 16 * s;
+        if let Some(label) = opts.colorbar_label {
+            bar_w = bar_w.max(text_width(label, s)).min((self.width as i32 - 24 * s).max(1));
+        }
         let x0 = (self.width as i32 - bar_w - pad_x).max(8 * s);
-        let y0 = (self.height.saturating_sub(bottom_inset) as i32 - 34 * s).max(8 * s);
-        let (panel_bg, border, fg, muted) = match theme {
+        let y0 = (self.height.saturating_sub(opts.bottom_inset) as i32 - 34 * s).max(8 * s);
+        let colormap = opts.iso_colormap;
+        let (panel_bg, border, fg, muted) = match opts.theme {
             Theme::Light => (0xfafbfd_u32, 0xcfd7e0_u32, 0x1f2937_u32, 0x526071_u32),
             Theme::Dark => (0x1c2736_u32, 0x3a4c64_u32, 0xe6edf5_u32, 0x9fb0c5_u32),
         };
         self.fill_rect(x0 - 8 * s, y0 - 16 * s, bar_w + 16 * s, bar_h + 38 * s, panel_bg);
         self.stroke_rect(x0 - 8 * s, y0 - 16 * s, bar_w + 16 * s, bar_h + 38 * s, border);
-        let title = if flipped {
-            format!("{} (-V)", colormap.label())
+        if let Some(label) = opts.colorbar_label {
+            draw_colorbar_label(self, x0, y0 - 12 * s, label, muted, s, bar_w);
+        } else if opts.iso_flip_sign {
+            draw_text(self, x0, y0 - 12 * s, &format!("{} (-V)", colormap.label()), muted, s);
         } else {
-            colormap.label().to_string()
-        };
-        draw_text(self, x0, y0 - 12 * s, &title, muted, s);
+            draw_text(self, x0, y0 - 12 * s, colormap.label(), muted, s);
+        }
         for dx in 0..bar_w {
             let t = dx as f32 / (bar_w - 1).max(1) as f32;
             let [r, g, b] = colormap.sample(t);
@@ -1894,15 +1895,15 @@ impl Canvas {
         }
         self.stroke_rect(x0, y0, bar_w, bar_h, border);
         let fmt = |v: f32| -> String {
-            if !v.is_finite() || v.abs() < 1e-12 {
+            if !v.is_finite() || v == 0.0 || (!mesh.custom_color_range && v.abs() < 1e-12) {
                 "0".to_string()
             } else {
                 let s = if v < 0.0 { "-" } else { "" };
                 format!("{s}{}", format_iso_value(v.abs()))
             }
         };
-        let lo_txt = fmt(cmin);
-        let hi_txt = fmt(cmax);
+        let lo_txt = fmt(mesh.color_min);
+        let hi_txt = fmt(mesh.color_max);
         draw_text(self, x0, y0 + bar_h + 5 * s, &lo_txt, fg, s);
         let hw = text_width(&hi_txt, s);
         draw_text(self, x0 + bar_w - hw, y0 + bar_h + 5 * s, &hi_txt, fg, s);
@@ -1916,7 +1917,7 @@ impl Canvas {
         area2: f32,
         is_back: bool,
         rgb: [u8; 3],
-        color_map: Option<([f32; 3], f32, f32, ColorMap)>,
+        color_map: Option<([f32; 3], &IsoMesh, ColorMap)>,
         theme: Theme,
         smooth_peel: bool,
         base_opacity: f32,
@@ -1976,9 +1977,14 @@ impl Canvas {
                 let uy = ny / nlen;
                 let uz = (nz / nlen).abs();
 
-                let frag_rgb = if let Some((cv, cmin, cmax, cm)) = color_map {
-                    let c = w0 * cv[0] + w1 * cv[1] + w2 * cv[2];
-                    let t = (c - cmin) / (cmax - cmin).max(1e-12);
+                let frag_rgb = if let Some((cv, mesh, cm)) = color_map {
+                    let t = if mesh.custom_color_range {
+                        let [a, b, c] = cv.map(f64::from);
+                        custom_color_position(mesh, f64::from(w0) * a + f64::from(w1) * b + f64::from(w2) * c)
+                    } else {
+                        let c = w0 * cv[0] + w1 * cv[1] + w2 * cv[2];
+                        (c - mesh.color_min) / (mesh.color_max - mesh.color_min).max(1e-12)
+                    };
                     cm.sample(t)
                 } else {
                     rgb
@@ -2646,6 +2652,71 @@ impl Canvas {
             self.draw_orientation_axes(view, opts.theme, opts.bottom_inset);
         }
         DrawStats { bonds_truncated }
+    }
+}
+
+// Custom bounds can span the entire finite f32 domain or be much closer than
+// the legacy auto-range floor. Wider arithmetic handles both and maps 0 to
+// exactly 0.5 for symmetric bounds.
+fn custom_color_position(mesh: &IsoMesh, value: f64) -> f32 {
+    let min = f64::from(mesh.color_min);
+    ((value - min) / (f64::from(mesh.color_max) - min)) as f32
+}
+
+#[cfg(test)]
+#[test]
+fn symmetric_color_position_maps_zero_to_exact_midpoint() {
+    for bound in [f32::from_bits(1), 1e-6, f32::MAX] {
+        let mesh = IsoMesh { color_min: -bound, color_max: bound, ..IsoMesh::default() };
+        assert_eq!(custom_color_position(&mesh, 0.0), 0.5);
+        assert_eq!(custom_color_position(&mesh, f64::from(-bound)), 0.0);
+        assert_eq!(custom_color_position(&mesh, f64::from(bound)), 1.0);
+    }
+}
+
+fn draw_colorbar_label(
+    canvas: &mut Canvas,
+    x: i32,
+    y: i32,
+    text: &str,
+    color: u32,
+    scale: i32,
+    max_width: i32,
+) {
+    let width = text_width(text, scale);
+    let fit = max_width.min(width);
+    for (i, ch) in text.chars().enumerate() {
+        for (row, &bits) in colorbar_glyph(ch).iter().enumerate() {
+            for col in 0..5 {
+                if bits & (1 << (4 - col)) != 0 {
+                    let left = (i as i32 * 6 + col) * scale;
+                    let x0 = left * fit / width;
+                    let x1 = (left + scale) * fit / width;
+                    canvas.fill_rect(x + x0, y + row as i32 * scale, x1 - x0, scale, color);
+                }
+            }
+        }
+    }
+}
+
+// Supplement the UI font for printable ASCII in user-supplied labels.
+fn colorbar_glyph(ch: char) -> [u8; 7] {
+    match ch {
+        '!' => [4, 4, 4, 4, 4, 0, 4],
+        '"' => [10, 10, 10, 0, 0, 0, 0],
+        '$' => [4, 15, 20, 14, 5, 30, 4],
+        '&' => [12, 18, 20, 8, 21, 18, 13],
+        '\'' => [4, 4, 8, 0, 0, 0, 0],
+        ';' => [0, 12, 12, 0, 12, 4, 8],
+        '?' => [14, 17, 1, 2, 4, 0, 4],
+        '@' => [14, 17, 23, 21, 23, 16, 14],
+        '\\' => [16, 8, 8, 4, 2, 2, 1],
+        '_' => [0, 0, 0, 0, 0, 0, 31],
+        '`' => [8, 4, 2, 0, 0, 0, 0],
+        '{' => [2, 4, 4, 8, 4, 4, 2],
+        '}' => [8, 4, 4, 2, 4, 4, 8],
+        '~' => [0, 0, 9, 22, 0, 0, 0],
+        _ => glyph_5x7(ch),
     }
 }
 
